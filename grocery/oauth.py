@@ -1,8 +1,9 @@
 """VkusVill OAuth 2.0 (authorization code + PKCE) for a chat account.
 
-- /accounts connect vkusvill -> builds an auth link (PKCE) for the chat
-- local HTTP callback server (default 0.0.0.0:8080/callback) receives ?code&state
-- exchanges the code for tokens and stores them per chat (file, chmod 600)
+Secrets (client_id/secret, tokens) live **in Telegram**: in the chat profile
+file (pinned profile.yaml), never in server-side files. The bot sets them via
+/accounts set ..., exchanges the code in the callback server and writes the
+tokens back into the chat profile.
 """
 from __future__ import annotations
 import base64, hashlib, json, os, secrets, threading, time
@@ -14,7 +15,6 @@ AUTH_URL = "https://oauth.vkusvill.ru/oauth2/auth"
 TOKEN_URL = "https://oauth.vkusvill.ru/oauth2/token"
 DEFAULT_SCOPE = "catalog.search purchase_history.read discounts.view recommendations.personalized offline_access"
 DEFAULT_CALLBACK_PORT = 8080
-TOKEN_DIR = os.environ.get("GROCERY_TOKEN_DIR", "/var/lib/grocery/tokens")
 
 
 def _b64url(data: bytes) -> str:
@@ -35,33 +35,85 @@ class OAuthConfig:
         self.redirect_uri = redirect_uri or os.environ.get("VKUSVILL_REDIRECT_URI", "")
         self.scope = scope
 
+    @classmethod
+    def from_state(cls, state: dict, default_redirect: str = "") -> "OAuthConfig":
+        """Build config from the chat-stored oauth state dict (Telegram profile)."""
+        state = state or {}
+        return cls(client_id=(state.get("client_id") or "").strip(),
+                   client_secret=(state.get("client_secret") or "").strip(),
+                   redirect_uri=(state.get("redirect_uri") or default_redirect or "").strip(),
+                   scope=(state.get("scope") or DEFAULT_SCOPE))
+
     @property
     def configured(self) -> bool:
         return bool(self.client_id and self.client_secret and self.redirect_uri)
 
 
 class OAuthManager:
-    """Holds pending auth states per chat and stores tokens on disk (never in chat)."""
+    """OAuth flow with secrets kept in the chat profile (Telegram), not on disk.
 
-    def __init__(self, config: OAuthConfig, token_dir: str = TOKEN_DIR):
-        self.config = config
-        self.token_dir = token_dir
+    get_state(chat_id) -> dict with client_id/client_secret/redirect_uri/tokens
+    set_state(chat_id, dict) -> persists it into the chat profile file
+    """
+
+    def __init__(self, config: Optional[OAuthConfig] = None,
+                 get_state=None, set_state=None):
+        self.config = config or OAuthConfig()
+        self.get_state = get_state
+        self.set_state = set_state
         self.pending: Dict[str, dict] = {}
         self._lock = threading.Lock()
 
+    # ---- per-chat state (in chat profile) ----
+    @staticmethod
+    def _norm(chat_id):
+        cid = str(chat_id).strip()
+        return int(cid) if cid.lstrip("-").isdigit() else cid
+
+    def _state(self, chat_id) -> dict:
+        if self.get_state:
+            return self.get_state(self._norm(chat_id)) or {}
+        return {}
+
+    def _update_state(self, chat_id, **kw):
+        chat_id = self._norm(chat_id)
+        st = dict(self._state(chat_id))
+        st.update(kw)
+        if self.set_state:
+            self.set_state(chat_id, st)
+        return st
+
+    def chat_config(self, chat_id) -> OAuthConfig:
+        """Chat's own OAuth client (set in chat); env config is only a fallback."""
+        st = self._state(chat_id)
+        if st.get("client_id") and st.get("client_secret"):
+            return OAuthConfig.from_state(st, default_redirect=self.config.redirect_uri)
+        return self.config
+
+    def set_client(self, chat_id, client_id: str, client_secret: str, redirect_uri: str = "",
+                   scope: str = ""):
+        self._update_state(chat_id, client_id=client_id, client_secret=client_secret,
+                           redirect_uri=redirect_uri or self.config.redirect_uri,
+                           **({"scope": scope} if scope else {}))
+        return self.chat_config(chat_id)
+
     def start_auth(self, chat_id: int) -> Dict[str, str]:
-        if not self.config.configured:
-            raise RuntimeError("OAuth client is not configured on the server "
-                               "(VKUSVILL_CLIENT_ID / VKUSVILL_CLIENT_SECRET / VKUSVILL_REDIRECT_URI)")
+        cfg = self.chat_config(chat_id)
+        if not cfg.configured:
+            raise RuntimeError("OAuth-клиент не настроен: пришлите боту client_id и client_secret "
+                               "командой /accounts set vkusvill <client_id> <client_secret> [redirect_uri]")
         pkce = make_pkce()
         state = secrets.token_urlsafe(24)
         with self._lock:
-            self.pending[state] = {"chat_id": str(chat_id), "verifier": pkce["verifier"], "ts": time.time()}
+            self.pending[state] = {"chat_id": self._norm(chat_id), "verifier": pkce["verifier"],
+                                   "ts": time.time(), "redirect_uri": cfg.redirect_uri,
+                                   "client_id": cfg.client_id, "client_secret": cfg.client_secret,
+                                   "scope": cfg.scope}
         params = {
             "response_type": "code",
-            "client_id": self.config.client_id,
-            "redirect_uri": self.config.redirect_uri,
-            "scope": self.config.scope,
+            "client_id": cfg.client_id,
+            "redirect_uri": cfg.redirect_uri,
+            "scope": cfg.scope,
             "state": state,
             "code_challenge": pkce["challenge"],
             "code_challenge_method": "S256",
@@ -81,9 +133,9 @@ class OAuthManager:
         data = urllib.parse.urlencode({
             "grant_type": "authorization_code",
             "code": code,
-            "redirect_uri": self.config.redirect_uri,
-            "client_id": self.config.client_id,
-            "client_secret": self.config.client_secret,
+            "redirect_uri": pend.get("redirect_uri") or getattr(self.config, "redirect_uri", ""),
+            "client_id": pend.get("client_id") or getattr(self.config, "client_id", ""),
+            "client_secret": pend.get("client_secret") or getattr(self.config, "client_secret", ""),
             "code_verifier": pend["verifier"],
         }).encode()
         req = urllib.request.Request(TOKEN_URL, data=data,
@@ -98,28 +150,14 @@ class OAuthManager:
         self.save_tokens(pend["chat_id"], token)
         return {"ok": True, "chat_id": pend["chat_id"], "token": token}
 
-    # ---- token storage (server-side only; never in chat/profile) ----
-    def _path(self, chat_id) -> str:
-        os.makedirs(self.token_dir, exist_ok=True)
-        return os.path.join(self.token_dir, f"{chat_id}.json")
-
+    # ---- token storage: in the chat profile (Telegram), not on server disk ----
     def save_tokens(self, chat_id, token: dict):
         token = dict(token)
         token["saved_at"] = time.time()
-        path = self._path(chat_id)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(token, f)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
+        self._update_state(chat_id, tokens=token)
 
     def load_tokens(self, chat_id) -> Optional[dict]:
-        try:
-            with open(self._path(chat_id), encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return None
+        return (self._state(chat_id) or {}).get("tokens")
 
     def is_authorized(self, chat_id) -> bool:
         t = self.load_tokens(chat_id)
@@ -129,11 +167,12 @@ class OAuthManager:
         t = self.load_tokens(chat_id)
         if not t or not t.get("refresh_token"):
             return None
+        cfg = self.chat_config(chat_id)
         data = urllib.parse.urlencode({
             "grant_type": "refresh_token",
             "refresh_token": t["refresh_token"],
-            "client_id": self.config.client_id,
-            "client_secret": self.config.client_secret,
+            "client_id": cfg.client_id,
+            "client_secret": cfg.client_secret,
         }).encode()
         req = urllib.request.Request(TOKEN_URL, data=data,
                                      headers={"Content-Type": "application/x-www-form-urlencoded"})

@@ -119,8 +119,9 @@ def test_accounts_connect_vkusvill_and_lenta():
     bot.cmd(1, {}, "/accounts connect vkusvill")
     txt_vv = api.sent[-1][1]
     assert "vkusvill.ru/oauth/registration/" in txt_vv
-    assert "не настроена" in txt_vv
-    assert "не отправляйте секреты" in txt_vv.lower()
+    assert "/accounts set vkusvill" in txt_vv
+    assert "157.228.141.19:8080/callback" in txt_vv
+    assert "в Telegram" in txt_vv
 
     bot.profile(1)["accounts"]["vkusvill"] = {"connected": True}
     bot.cmd(1, {}, "/accounts connect vkusvill")

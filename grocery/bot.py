@@ -73,7 +73,9 @@ class GroceryBot:
         self.profiles: Dict[int, dict] = {}
         self.providers = providers or {"vkusvill": VkusVillProvider(), "lenta": LentaProvider()}
         self.llm: Optional[LLMClient] = llm if llm is not None else (LLMClient() if os.environ.get("LLM_API_KEY") else None)
-        self.oauth = OAuthManager(OAuthConfig())
+        self.oauth = OAuthManager(OAuthConfig(),
+                                  get_state=lambda cid: (self.profile(cid).get("oauth") or {}),
+                                  set_state=self._set_oauth_state)
         self._oauth_server = None
         self.llm_calls = 0
         self._offset = None
@@ -465,6 +467,25 @@ class GroceryBot:
             self.send(chat_id, self.accounts_help_text())
             return
 
+        if parts and parts[0] in ("set", "задать", "секрет", "secrets"):
+            toks0 = (arg or "").strip().split(None, 2)   # ["set", "<store>", "<rest>"]
+            key = toks0[1].lower() if len(toks0) > 1 else ""
+            val = toks0[2].strip() if len(toks0) > 2 else ""
+            if key in ("vkusvill", "вкусвилл", "вв", "vv"):
+                toks = val.split()
+                if len(toks) < 2:
+                    self.send(chat_id, "Напишите: /accounts set vkusvill <client_id> <client_secret> [redirect_uri]")
+                    return
+                cid, csec = toks[0], toks[1]
+                redir = toks[2] if len(toks) > 2 else "http://157.228.141.19:8080/callback"
+                scope = " ".join(toks[3:]) if len(toks) > 3 else ""
+                self.oauth.set_client(chat_id, cid, csec, redir, scope)
+                self.send(chat_id, "Секреты ВкусВилл сохранены в профиле чата (закреплённый файл в Telegram).\n"
+                                   "Теперь: /accounts connect vkusvill")
+                return
+            self.send(chat_id, "Укажите магазин: /accounts set vkusvill <client_id> <client_secret> [redirect_uri]")
+            return
+
         if parts and parts[0] in ("code", "код"):
             raw = (arg or "").strip()
             raw = raw.split(None, 1)[1] if " " in raw else ""
@@ -475,7 +496,7 @@ class GroceryBot:
         if parts and parts[0] in ("connect", "подключить"):
             store = parts[1] if len(parts) > 1 else ""
             if store in ("vkusvill", "вкусвилл", "вв", "vv"):
-                if self.oauth.config.configured:
+                if self.oauth.chat_config(chat_id).configured:
                     try:
                         started = self.oauth.start_auth(chat_id)
                         self.send(
@@ -495,23 +516,27 @@ class GroceryBot:
                 else:
                     self.send(
                         chat_id,
-                        "ВкусВилл — подключение OAuth:\n"
-                        "Сейчас автоматическая OAuth-авторизация через бота ещё не настроена на сервере.\n\n"
-                        "Что работает уже сейчас без авторизации:\n"
+                        "ВкусВилл — подключение OAuth.\n\n"
+                        "Что работает уже сейчас (без авторизации):\n"
                         "• поиск товаров и цен\n"
                         "• создание ссылки на корзину\n\n"
                         "Зачем нужна авторизация:\n"
                         "• точное наличие по вашему адресу доставки\n"
                         "• персональный каталог и скидки\n\n"
-                        "Как подключить (шаги):\n"
+                        "Как подключить (3 шага, всё в этом чате):\n"
                         "1. Зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/\n"
-                        "2. В поле Redirect URI впишите адрес нашего сервера: http://157.228.141.19:8080/callback "
-                        "(или свой домен, если он есть).\n"
-                        "3. На почту придут client_id, client_secret, redirect_uri, scope\n"
-                        "4. В личном кабинете ВкусВилл укажите адрес доставки\n"
-                        "5. Не отправляйте секреты в общий чат — передайте их владельцу бота для записи в конфиг сервера\n\n"
-                        "Подробная справка: /accounts help",
+                        "   В поле Redirect URI впишите: http://157.228.141.19:8080/callback\n"
+                        "   (если у вас свой домен — https://<домен>/callback)\n"
+                        "   Отметьте действия «Каталог» и «История покупок».\n"
+                        "2. Пришлите секреты в этот чат одной командой:\n"
+                        "   /accounts set vkusvill <client_id> <client_secret>\n"
+                        "   Секреты будут сохранены в файле-профиле этого чата (в Telegram), "
+                        "на сервере они не хранятся.\n"
+                        "3. Затем /accounts connect vkusvill — бот пришлёт ссылку для входа.\n\n"
+                        "В личном кабинете ВкусВилл должен быть указан адрес доставки.\n"
+                        "Подробнее: /accounts help",
                     )
+                return
                 return
             if store in ("lenta", "лента"):
                 self.send(
@@ -525,7 +550,8 @@ class GroceryBot:
             self.send(
                 chat_id,
                 "Укажите магазин:\n"
-                "• /accounts connect vkusvill — инструкция по подключению ВкусВилла\n"
+                "• /accounts connect vkusvill — подключение ВкусВилла\n"
+                "• /accounts set vkusvill <client_id> <client_secret> — сохранить OAuth-секреты в этот чат\n"
                 "• /accounts connect lenta — статус авторизации Ленты\n"
                 "• /accounts help — подробная справка",
             )
@@ -537,12 +563,17 @@ class GroceryBot:
                 "Неизвестная подкоманда. Доступно:\n"
                 "• /accounts — статус аккаунтов\n"
                 "• /accounts help — как пройти авторизацию\n"
+                "• /accounts set vkusvill <client_id> <client_secret> — сохранить секреты в чат\n"
                 "• /accounts connect vkusvill — подключение ВкусВилла\n"
                 "• /accounts connect lenta — информация по Ленте",
             )
             return
 
-        lines = ["Статус аккаунтов магазинов:"]
+        oa = p.get("oauth") or {}
+        sec_line = ("секреты (client_id/secret): сохранены в этом чате и в Telegram"
+                    if oa.get("client_id") and oa.get("client_secret") else
+                    "секреты (client_id/secret): не заданы — /accounts set vkusvill <client_id> <client_secret>")
+        lines = ["Статус аккаунтов магазинов:", f"• ВкусВилл: {sec_line}"]
         for sid, prov in self.providers.items():
             status = prov.check_auth() if hasattr(prov, "check_auth") else {"authorized": False}
             if sid == "vkusvill":
@@ -559,10 +590,17 @@ class GroceryBot:
             "",
             "Команды:",
             "• /accounts help — пошаговая инструкция по авторизации",
+            "• /accounts set vkusvill <client_id> <client_secret> — сохранить секреты в этот чат",
             "• /accounts connect vkusvill — как подключить ВкусВилл",
             "• /accounts connect lenta — нужна ли авторизация в Ленте",
         ]
         self.send(chat_id, "\n".join(lines))
+
+    def _set_oauth_state(self, chat_id: int, state: dict):
+        """Persist OAuth secrets/tokens in the CHAT profile (Telegram, pinned file)."""
+        p = self.profile(chat_id)
+        p["oauth"] = state
+        self.save_profile(chat_id, p)
 
     def _oauth_accept_code(self, chat_id: int, raw: str) -> str:
         """Fallback for OAuth: accept either the whole redirect URL or 'code state' pair."""
@@ -585,31 +623,28 @@ class GroceryBot:
 
     def accounts_help_text(self) -> str:
         return (
-            "Как настроить авторизацию в магазинах:\n\n"
-            "ВкусВилл:\n"
+            "Как подключить аккаунт магазина:\n\n"
+            "ВкусВилл (OAuth 2.0 + PKCE):\n"
             "• Без авторизации уже работают поиск товаров и создание ссылки на корзину.\n"
-            "• OAuth 2.0 + PKCE нужен для точного наличия по адресу и персонального каталога/скидок.\n"
+            "• Авторизация нужна для точного наличия по вашему адресу и персонального каталога.\n"
             "• Шаг 1: зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/\n"
-            "• Шаг 2 (Redirect URI): впишите адрес, куда ВкусВилл вернёт вас после входа — "
-            "это callback нашего бота: http://157.228.141.19:8080/callback. "
-            "Если есть свой домен с HTTPS — можно указать https://<домен>/callback. "
-            "Если публичного адреса нет — поставьте галочку «У моего сервиса нет публичного URI» "
-            "и укажите http://localhost:8080/callback.\n"
-            "• Шаг 3: получите на почту client_id, client_secret, redirect_uri и scope\n"
-            "• Шаг 4: задайте адрес доставки в личном кабинете ВкусВилл\n"
-            "• Шаг 5: не присылайте секреты в общий чат — передайте их владельцу бота для добавления в конфиг сервера "
-            "(client_id, client_secret и redirect_uri в /etc/grocery/grocery.env: VKUSVILL_CLIENT_ID, "
-            "VKUSVILL_CLIENT_SECRET, VKUSVILL_REDIRECT_URI)\n"
-            "• Шаг 6: после этого /accounts connect vkusvill пришлёт персональную ссылку для входа.\n\n"
+            "• Шаг 2: в поле Redirect URI впишите http://157.228.141.19:8080/callback\n"
+            "• Шаг 3: отметьте действия «Каталог» и «История покупок», получите на почту client_id и client_secret\n"
+            "• Шаг 4: пришлите секреты боту в этот чат:\n"
+            "  /accounts set vkusvill <client_id> <client_secret>\n"
+            "  Они сохранятся в файле-профиле чата (в Telegram) — на сервере секреты не хранятся.\n"
+            "• Шаг 5: задайте адрес доставки в личном кабинете ВкусВилл\n"
+            "• Шаг 6: /accounts connect vkusvill — бот пришлёт персональную ссылку для входа.\n"
+            "  После входа откроется страница «Готово» — вернитесь в чат.\n\n"
             "Лента:\n"
             "• Авторизация не требуется: поиск, остатки, рейтинг и создание корзины работают анонимно.\n"
             "• Токен mct_... нужен только для чтения профиля (для закупок не требуется).\n\n"
             "Что отправить боту:\n"
             "• /accounts — проверить статус\n"
-            "• /accounts connect vkusvill — открыть инструкцию для ВкусВилла\n"
+            "• /accounts set vkusvill <client_id> <client_secret> — сохранить секреты\n"
+            "• /accounts connect vkusvill — получить ссылку для входа\n"
             "• /accounts connect lenta — проверить требования Ленты\n"
-            "• /accounts code <URL> — если браузер не открыл страницу «Готово», скопируйте адрес из адресной строки "
-            "после входа и пришлите его этой командой\n"
+            "• /accounts code <URL> — если браузер не открыл страницу «Готово», пришлите полный URL после входа\n"
             "• /accounts help — показать эту справку"
         )
 

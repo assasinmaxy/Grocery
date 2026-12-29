@@ -3,10 +3,23 @@ import pytest
 from grocery.oauth import OAuthConfig, OAuthManager, make_pkce, make_callback_server, AUTH_URL
 
 
+class _Store:
+    """In-memory stand-in for the chat profile (secrets live in Telegram)."""
+    def __init__(self):
+        self.data = {}
+    def get_state(self, chat_id):
+        return self.data.get(str(chat_id), {})
+    def set_state(self, chat_id, st):
+        self.data[str(chat_id)] = st
+
+
 def _mgr(tmp_path):
     cfg = OAuthConfig(client_id="cid", client_secret="sec",
                       redirect_uri="http://157.228.141.19:8080/callback")
-    return OAuthManager(cfg, token_dir=str(tmp_path))
+    return OAuthManager(cfg, get_state=_store.get_state, set_state=_store.set_state)
+
+
+_store = _Store()
 
 
 def test_pkce_pair():
@@ -15,7 +28,7 @@ def test_pkce_pair():
 
 
 def test_not_configured_raises(tmp_path):
-    m = OAuthManager(OAuthConfig(client_id="", client_secret="", redirect_uri=""), token_dir=str(tmp_path))
+    m = OAuthManager(OAuthConfig(client_id="", client_secret="", redirect_uri=""))
     with pytest.raises(RuntimeError):
         m.start_auth(1)
 
@@ -58,14 +71,17 @@ def test_callback_success_saves_tokens(tmp_path, monkeypatch):
 
     monkeypatch.setattr("grocery.oauth.urllib.request.urlopen", lambda req, timeout=30: R())
     res = m.handle_callback({"code": "abc", "state": st["state"]})
-    assert res["ok"] is True and res["chat_id"] == "777"
+    assert res["ok"] is True and str(res["chat_id"]) == "777"
     assert m.is_authorized(777) is True
     assert m.load_tokens(777)["access_token"] == "AT"
-    mode = os.stat(os.path.join(m.token_dir, "777.json")).st_mode & 0o777
-    assert mode == 0o600
+    # tokens live in the chat state, not in a server-side file
+    assert "AT" in json.dumps(_store.get_state(777))
+    assert not tmp_path.exists() or not list(tmp_path.iterdir())
 
 
 def test_refresh(monkeypatch, tmp_path):
+    global _store
+    _store = _Store()
     m = _mgr(tmp_path)
     m.save_tokens(1, {"access_token": "old", "refresh_token": "r"})
 
@@ -120,8 +136,9 @@ def test_bot_connect_vkusvill_sends_oauth_link(monkeypatch, tmp_path):
                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
                                 "lenta": SeqProvider("lenta", "Лента", {})})
     bot.oauth = OAuthManager(OAuthConfig(client_id="cid", client_secret="sec",
-                                         redirect_uri="http://157.228.141.19:8080/callback"),
-                             token_dir=str(tmp_path))
+                                         redirect_uri="http://157.228.141.19:8080/callback"))
+    bot.oauth.get_state = lambda cid: (bot.profile(cid).get("oauth") or {})
+    bot.oauth.set_state = lambda cid, st: bot.profile(cid).__setitem__("oauth", st)
     bot.cmd(1, {}, "/accounts connect vkusvill")
     txt = api.sent[-1][1]
     assert "oauth2/auth" in txt and "code_challenge" in txt
@@ -135,8 +152,9 @@ def test_bot_oauth_code_command(monkeypatch, tmp_path):
                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
                                 "lenta": SeqProvider("lenta", "Лента", {})})
     bot.oauth = OAuthManager(OAuthConfig(client_id="cid", client_secret="sec",
-                                         redirect_uri="http://157.228.141.19:8080/callback"),
-                             token_dir=str(tmp_path))
+                                         redirect_uri="http://157.228.141.19:8080/callback"))
+    bot.oauth.get_state = lambda cid: (bot.profile(cid).get("oauth") or {})
+    bot.oauth.set_state = lambda cid, st: bot.profile(cid).__setitem__("oauth", st)
     st = bot.oauth.start_auth(1)
     class R:
         def read(self): return json.dumps({"access_token": "AT"}).encode()
@@ -158,8 +176,9 @@ def test_bot_oauth_code_empty_and_bad(tmp_path):
                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
                                 "lenta": SeqProvider("lenta", "Лента", {})})
     bot.oauth = OAuthManager(OAuthConfig(client_id="cid", client_secret="sec",
-                                         redirect_uri="http://x/callback"),
-                             token_dir=str(tmp_path))
+                                         redirect_uri="http://x/callback"))
+    bot.oauth.get_state = lambda cid: (bot.profile(cid).get("oauth") or {})
+    bot.oauth.set_state = lambda cid, st: bot.profile(cid).__setitem__("oauth", st)
     bot.cmd(1, {}, "/accounts code")
     assert "Пришлите ссылку" in api.sent[-1][1]
     bot.cmd(1, {}, "/accounts code badcode badstate")
@@ -173,8 +192,9 @@ def test_apply_chat_token_used_in_run(tmp_path):
     vv = SeqProvider("vkusvill", "ВкусВилл", {"говядина": [_prod(1, 1000)]})
     bot = GroceryBot(token="x", db_path=":memory:", api=api,
                      providers={"vkusvill": vv, "lenta": SeqProvider("lenta", "Лента", {})})
-    bot.oauth = OAuthManager(OAuthConfig(client_id="cid", client_secret="sec", redirect_uri="http://x/cb"),
-                             token_dir=str(tmp_path))
+    bot.oauth = OAuthManager(OAuthConfig(client_id="cid", client_secret="sec", redirect_uri="http://x/cb"))
+    bot.oauth.get_state = lambda cid: (bot.profile(cid).get("oauth") or {})
+    bot.oauth.set_state = lambda cid, st: bot.profile(cid).__setitem__("oauth", st)
     bot.oauth.save_tokens(1, {"access_token": "T1"})
     bot.state.save_message(1, 1, "u", "говядина")
     bot.cmd(1, {}, "/collect")
@@ -201,3 +221,86 @@ def test_main_starts_callback_server(monkeypatch, tmp_path):
     with pytest.raises(StopPolling):
         gb.main()
     assert started.get("port") == 8080
+
+
+def test_bot_accounts_set_stores_secrets_in_chat_profile(tmp_path):
+    from tests.test_bot import FakeAPI as F, SeqProvider
+    from grocery.bot import GroceryBot
+    api = F()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api,
+                     providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
+                                "lenta": SeqProvider("lenta", "Лента", {})})
+    saved = []
+    bot.api.send_document = lambda chat_id, fn, content, caption=None: (
+        saved.append(content.decode()), {"ok": True, "result": {"message_id": 9, "document": {"file_id": "f"}}})[1]
+    bot.cmd(1, {}, "/accounts set vkusvill CID CSECRET http://157.228.141.19:8080/callback")
+    p = bot.profile(1)
+    assert p["oauth"]["client_id"] == "CID"
+    assert p["oauth"]["client_secret"] == "CSECRET"
+    assert "CID" in saved[-1] and "CSECRET" in saved[-1]   # secrets go into the chat profile file
+    assert "сохранены" in api.sent[-1][1].lower()
+    # now connect works without env config
+    bot.cmd(1, {}, "/accounts connect vkusvill")
+    assert "oauth2/auth" in api.sent[-1][1]
+
+
+def test_bot_accounts_set_bad_args():
+    from tests.test_bot import FakeAPI as F, SeqProvider
+    from grocery.bot import GroceryBot
+    api = F()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api,
+                     providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
+                                "lenta": SeqProvider("lenta", "Лента", {})})
+    bot.cmd(1, {}, "/accounts set vkusvill onlyid")
+    assert "client_id" in api.sent[-1][1]
+    bot.cmd(1, {}, "/accounts set unknown a b")
+    assert "Укажите магазин" in api.sent[-1][1]
+
+
+def test_bot_accounts_status_shows_secrets_line():
+    from tests.test_bot import FakeAPI as F, SeqProvider
+    from grocery.bot import GroceryBot
+    api = F()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api,
+                     providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
+                                "lenta": SeqProvider("lenta", "Лента", {})})
+    bot.cmd(1, {}, "/accounts")
+    assert "секреты" in api.sent[-1][1]
+    bot.cmd(1, {}, "/accounts set vkusvill CID CS")
+    bot.cmd(1, {}, "/accounts")
+    assert "сохранены в этом чате" in api.sent[-1][1]
+
+
+def test_secrets_survive_restart_via_chat_profile():
+    """After a bot restart secrets come from the chat profile file, not server disk."""
+    from tests.test_bot import FakeAPI as F, SeqProvider
+    from grocery.bot import GroceryBot
+    import json as _json
+    api = F()
+    stored = {}
+    api.send_document = lambda chat_id, fn, content, caption=None: (
+        stored.__setitem__(chat_id, content.decode()),
+        {"ok": True, "result": {"message_id": 9, "document": {"file_id": "f"}}})[1]
+    bot1 = GroceryBot(token="x", db_path=":memory:", api=api,
+                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
+                                 "lenta": SeqProvider("lenta", "Лента", {})})
+    bot1.cmd(1, {}, "/accounts set vkusvill CID CSECRET")
+    assert "client_secret: CSECRET" in stored[1]
+
+    # "restart": new bot reads profile from the pinned document in the chat
+    api.get_chat = lambda cid: {"pinned_message": {"message_id": 9, "document": {"file_id": "f"}}}
+    api.get_file = lambda fid: {"file_path": "p"}
+    api.download_file = lambda fp, timeout=60: stored[1].encode()
+    bot2 = GroceryBot(token="x", db_path=":memory:", api=api,
+                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
+                                 "lenta": SeqProvider("lenta", "Лента", {})})
+    assert bot2.oauth.chat_config(1).client_id == "CID"
+    bot2.cmd(1, {}, "/accounts connect vkusvill")
+    assert "oauth2/auth" in api.sent[-1][1]
+
+
+def test_no_token_files_on_disk(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    m = _mgr(tmp_path)
+    m.save_tokens(42, {"access_token": "AT", "refresh_token": "RT"})
+    assert not list(tmp_path.rglob("*.json"))
