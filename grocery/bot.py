@@ -1155,7 +1155,10 @@ def main():
         print("TELEGRAM_BOT_TOKEN не задан", file=sys.stderr)
         sys.exit(2)
     bot = GroceryBot(token, db_path=os.environ.get("GROCERY_DB", "grocery.sqlite"))
-    bot.api.set_my_commands([{"command": c, "description": d} for c, d in COMMANDS])
+    try:
+        bot.api.set_my_commands([{"command": c, "description": d} for c, d in COMMANDS])
+    except Exception as e:
+        print(f"set_my_commands failed (continuing): {e}", file=sys.stderr, flush=True)
     # OAuth callback listener (always on, so the registered Redirect URI is live)
     if os.environ.get("VKUSVILL_CALLBACK_DISABLE", "") not in ("1", "true", "yes"):
         port = int(os.environ.get("VKUSVILL_CALLBACK_PORT", str(DEFAULT_CALLBACK_PORT)))

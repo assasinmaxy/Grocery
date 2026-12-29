@@ -304,3 +304,22 @@ def test_no_token_files_on_disk(tmp_path, monkeypatch):
     m = _mgr(tmp_path)
     m.save_tokens(42, {"access_token": "AT", "refresh_token": "RT"})
     assert not list(tmp_path.rglob("*.json"))
+
+
+def test_main_survives_set_commands_failure(monkeypatch):
+    import grocery.bot as gb
+    class StopPolling(Exception): pass
+    class Api:
+        def set_my_commands(self, c):
+            raise OSError("Connection reset by peer")
+    class Bot:
+        def __init__(self, *a, **k):
+            self.api = Api()
+            self.oauth = type("O", (), {"config": type("C", (), {"configured": False})()})()
+            self._oauth_server = None
+        def poll_forever(self): raise StopPolling()
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setenv("VKUSVILL_CALLBACK_DISABLE", "1")
+    monkeypatch.setattr(gb, "GroceryBot", Bot)
+    with pytest.raises(StopPolling):
+        gb.main()
