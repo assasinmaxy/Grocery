@@ -14,6 +14,7 @@ from typing import Dict, Optional
 AUTH_URL = "https://oauth.vkusvill.ru/oauth2/auth"
 TOKEN_URL = "https://oauth.vkusvill.ru/oauth2/token"
 DEFAULT_SCOPE = "catalog.search purchase_history.read discounts.view recommendations.personalized offline_access"
+DEFAULT_REDIRECT_URI = "http://157.228.141.19:8080/callback"
 DEFAULT_CALLBACK_PORT = 8080
 
 
@@ -32,7 +33,7 @@ class OAuthConfig:
                  redirect_uri: Optional[str] = None, scope: str = DEFAULT_SCOPE):
         self.client_id = client_id or os.environ.get("VKUSVILL_CLIENT_ID", "")
         self.client_secret = client_secret or os.environ.get("VKUSVILL_CLIENT_SECRET", "")
-        self.redirect_uri = redirect_uri or os.environ.get("VKUSVILL_REDIRECT_URI", "")
+        self.redirect_uri = redirect_uri or os.environ.get("VKUSVILL_REDIRECT_URI", "") or DEFAULT_REDIRECT_URI
         self.scope = scope
 
     @classmethod
@@ -91,9 +92,18 @@ class OAuthManager:
         return self.config
 
     def verify_client(self, client_id: str, client_secret: str) -> dict:
-        """Cheap credentials check: client_credentials grant. 401/invalid_client -> bad creds."""
+        """Check client credentials against the VkusVill OAuth server.
+
+        A client_credentials grant may be disabled for a client, so we do what the
+        real flow will do: an authorization_code exchange with a dummy code.
+        The server authenticates the client first:
+          * invalid_client / 401  -> credentials are wrong;
+          * invalid_grant (or any other error) -> credentials were accepted.
+        """
         data = urllib.parse.urlencode({
-            "grant_type": "client_credentials",
+            "grant_type": "authorization_code",
+            "code": "dummy-probe-code",
+            "redirect_uri": self.config.redirect_uri or DEFAULT_REDIRECT_URI,
             "client_id": client_id,
             "client_secret": client_secret,
         }).encode()
@@ -108,7 +118,11 @@ class OAuthManager:
                 body = json.loads(e.read().decode())
             except Exception:
                 body = {}
-            return {"ok": False, "status": e.code, "error": body.get("error") or f"http_{e.code}"}
+            err = body.get("error") or f"http_{e.code}"
+            if err in ("invalid_client", "unauthorized_client") or e.code == 401:
+                return {"ok": False, "status": e.code, "error": err}
+            # client authenticated; only the dummy code was rejected
+            return {"ok": True, "status": e.code, "error": err}
         except Exception as e:
             return {"ok": False, "status": 0, "error": str(e)}
 

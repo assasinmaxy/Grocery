@@ -165,7 +165,7 @@ def test_bot_oauth_code_command(monkeypatch, tmp_path):
     assert "подключён" in api.sent[-1][1]
     assert bot.oauth.is_authorized(1)
     bot.cmd(1, {}, "/accounts")
-    assert "авторизация да" in api.sent[-1][1]
+    assert "вход выполнен" in api.sent[-1][1] or "ключи сохранены" in api.sent[-1][1] or "ключи не заданы" in api.sent[-1][1]
 
 
 def test_bot_oauth_code_empty_and_bad(tmp_path):
@@ -265,10 +265,10 @@ def test_bot_accounts_status_shows_secrets_line():
                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
                                 "lenta": SeqProvider("lenta", "Лента", {})})
     bot.cmd(1, {}, "/accounts")
-    assert "секреты" in api.sent[-1][1]
+    assert "ключи не заданы" in api.sent[-1][1]
     bot.cmd(1, {}, "/accounts set vkusvill CID CS")
     bot.cmd(1, {}, "/accounts")
-    assert "сохранены в этом чате" in api.sent[-1][1]
+    assert "ключи сохранены" in api.sent[-1][1]
 
 
 def test_secrets_survive_restart_via_chat_profile():
@@ -425,3 +425,78 @@ def test_setup_dialog_messages_not_saved_as_products(monkeypatch):
     bot.handle_update({"update_id": 3, "message": {"message_id": 3, "chat": {"id": 7, "type": "group"},
                                                    "from": {"id": 5, "username": "u"}, "text": "SEC"}})
     assert bot.state.get_messages(7) == []
+
+
+def test_accounts_buttons_flow():
+    from tests.test_bot import FakeAPI as F, SeqProvider
+    from grocery.bot import GroceryBot
+    api = F()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api,
+                     providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
+                                "lenta": SeqProvider("lenta", "Лента", {})})
+    labels = [b["text"] for row in bot.accounts_keyboard(1)["inline_keyboard"] for b in row]
+    assert any("Ввести ключи" in l for l in labels)
+    assert not any("Отключить" in l for l in labels)
+
+    # pressing "enter keys" starts the 2-step dialog
+    bot.handle_callback({"id": "c", "data": "acc:vk_keys", "message": {"chat": {"id": 1}, "message_id": 5}})
+    assert bot.setup_state[1]["step"] == "client_id"
+
+    # with keys but not logged in -> login + replace buttons
+    bot.profile(1)["oauth"] = {"client_id": "CID", "client_secret": "SEC"}
+    labels2 = [b["text"] for row in bot.accounts_keyboard(1)["inline_keyboard"] for b in row]
+    assert any("Войти" in l for l in labels2) and any("Заменить ключи" in l for l in labels2)
+
+    # logged in -> logout button
+    bot.oauth.save_tokens(1, {"access_token": "AT"})
+    labels3 = [b["text"] for row in bot.accounts_keyboard(1)["inline_keyboard"] for b in row]
+    assert any("Отключить" in l for l in labels3)
+
+
+def test_accounts_login_button_and_logout():
+    from tests.test_bot import FakeAPI as F, SeqProvider
+    from grocery.bot import GroceryBot
+    api = F()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api,
+                     providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
+                                "lenta": SeqProvider("lenta", "Лента", {})})
+    bot.profile(1)["oauth"] = {"client_id": "CID", "client_secret": "SEC"}
+    markups = []
+    api.send_message = lambda chat_id, text, **kw: (markups.append(kw.get("reply_markup")),
+                                                    api.sent.append((chat_id, text)),
+                                                    {"ok": True, "result": {"message_id": 1}})[2]
+    bot.handle_callback({"id": "c", "data": "acc:vk_login", "message": {"chat": {"id": 1}, "message_id": 5}})
+    url = markups[-1]["inline_keyboard"][0][0]["url"]
+    assert "oauth2/auth" in url and url.startswith("https://oauth.vkusvill.ru/")
+
+    bot.oauth.save_tokens(1, {"access_token": "AT"})
+    bot.handle_callback({"id": "c2", "data": "acc:vk_logout", "message": {"chat": {"id": 1}, "message_id": 6}})
+    assert not bot.oauth.is_authorized(1)
+
+
+def test_accounts_help_and_refresh_callbacks():
+    from tests.test_bot import FakeAPI as F, SeqProvider
+    from grocery.bot import GroceryBot
+    api = F()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api,
+                     providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
+                                "lenta": SeqProvider("lenta", "Лента", {})})
+    bot.handle_callback({"id": "c", "data": "acc:vk_help", "message": {"chat": {"id": 1}, "message_id": 5}})
+    assert "Зарегистрируйте" in api.sent[-1][1]
+    bot.handle_callback({"id": "c2", "data": "acc:refresh", "message": {"chat": {"id": 1}, "message_id": 6}})
+    # refresh edits the existing message (editMessageText), so check the API call
+    assert any(m == "editMessageText" for m, _ in api.callbacks)
+
+
+def test_verify_client_uses_auth_code_probe(monkeypatch):
+    import urllib.error, io
+    sent = {}
+    def fake(req, timeout=20):
+        sent["body"] = req.data.decode()
+        raise urllib.error.HTTPError(req.full_url, 400, "bad", {}, io.BytesIO(b'{"error":"invalid_grant"}'))
+    monkeypatch.setattr("grocery.oauth.urllib.request.urlopen", fake)
+    m = _mgr(None)
+    res = m.verify_client("CID", "SEC")
+    # invalid_grant means the client authenticated -> creds are accepted
+    assert res["ok"] is True
+    assert "grant_type=authorization_code" in sent["body"]

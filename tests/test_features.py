@@ -102,7 +102,7 @@ def test_accounts_command():
     bot.cmd(1, {}, "/accounts")
     txt = api.sent[-1][1]
     assert "ВкусВилл" in txt and "Лента" in txt
-    assert "/accounts help" in txt and "/accounts connect vkusvill" in txt
+    assert "ключи не заданы" in txt  # status + buttons instead of long instructions
 
 
 def test_accounts_help():
@@ -111,17 +111,14 @@ def test_accounts_help():
     txt = api.sent[-1][1]
     assert "https://vkusvill.ru/oauth/registration/" in txt
     assert "Лента" in txt and "анонимно" in txt
-    assert "/accounts connect vkusvill" in txt
+    assert "Ввести ключи" in txt and "Войти в ВкусВилл" in txt
 
 
 def test_accounts_connect_vkusvill_and_lenta():
     bot, api, _, _ = _bot()
     bot.cmd(1, {}, "/accounts connect vkusvill")
-    txt_vv = api.sent[-1][1]
-    assert "vkusvill.ru/oauth/registration/" in txt_vv
-    assert "/accounts set vkusvill" in txt_vv
-    assert "157.228.141.19:8080/callback" in txt_vv
-    assert "в Telegram" in txt_vv
+    # without saved keys the bot shows the accounts screen with a "keys" button
+    assert "ключи не заданы" in api.sent[-1][1]
 
     bot.profile(1)["accounts"]["vkusvill"] = {"connected": True}
     bot.cmd(1, {}, "/accounts connect vkusvill")
@@ -222,10 +219,11 @@ def test_menu_magaziny_callback_shows_keyboard():
 def test_menu_english_commands_and_russian_aliases():
     from grocery.bot import COMMANDS, ALIASES
     names = [c for c, _ in COMMANDS]
-    assert names[:16] == ["menu", "collect", "settings", "stores", "address", "triggers", "budget",
+    assert names[:15] == ["menu", "collect", "settings", "stores", "address", "triggers", "budget",
                           "threshold", "balance", "priority", "questions", "manifest", "reset",
-                          "profile", "accounts", "accounts_vkusvill_set"]
+                          "profile", "accounts"]
     assert "help" in names
+    assert "accounts_vkusvill_set" not in names  # credentials are entered via buttons, not a long command
     # no transliteration left
     for c in names:
         assert c not in ("sobiray", "nastroyki", "magaziny", "adres", "triggery", "byudzhet",

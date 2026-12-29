@@ -158,7 +158,7 @@ def test_accounts_and_unknown_args():
     bot = GroceryBot(token="x", db_path=":memory:", api=api, providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
                                                                          "lenta": SeqProvider("lenta", "Лента", {})})
     bot.cmd(1, {}, "/accounts connect vkusvill")
-    assert "OAuth" in api.sent[-1][1]
+    assert "ключи" in api.sent[-1][1] or "OAuth" in api.sent[-1][1]
 
 
 def test_check_preflight_skips_bad_time():

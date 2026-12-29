@@ -36,8 +36,7 @@ COMMANDS = [
     ("manifest", "Манифест предпочтений"),
     ("reset", "Сбросить список продуктов"),
     ("profile", "Показать профиль чата"),
-    ("accounts", "Аккаунты магазинов"),
-    ("accounts_vkusvill_set", "Подключить ВкусВилл (OAuth)"),
+    ("accounts", "Аккаунты и подключение магазинов"),
     ("help", "Справка"),
 ]
 
@@ -329,6 +328,26 @@ class GroceryBot:
     def handle_callback(self, cq: dict):
         data = cq.get("data", "")
         chat_id = cq["message"]["chat"]["id"]
+        if data.startswith("acc:"):
+            action = data.split(":", 1)[1]
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            mid = cq["message"]["message_id"]
+            if action == "vk_keys":
+                self.cmd_vkusvill_setup(chat_id)
+            elif action == "vk_login":
+                self._vk_start_login(chat_id)
+            elif action == "vk_logout":
+                p = self.profile(chat_id)
+                oa = p.get("oauth") or {}
+                oa.pop("tokens", None)
+                p["oauth"] = oa
+                self.save_profile(chat_id, p)
+                self.show_accounts(chat_id, mid)
+            elif action == "vk_help":
+                self.send(chat_id, self.accounts_help_text())
+            elif action == "refresh":
+                self.show_accounts(chat_id, mid)
+            return
         if data.startswith("menu:"):
             action = data.split(":", 1)[1]
             self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
@@ -523,27 +542,7 @@ class GroceryBot:
                 if acc.get("vkusvill"):
                     self.send(chat_id, "ВкусВилл: аккаунт уже отмечен как подключённый. Статус: /accounts")
                 else:
-                    self.send(
-                        chat_id,
-                        "ВкусВилл — подключение OAuth.\n\n"
-                        "Что работает уже сейчас (без авторизации):\n"
-                        "• поиск товаров и цен\n"
-                        "• создание ссылки на корзину\n\n"
-                        "Зачем нужна авторизация:\n"
-                        "• точное наличие по вашему адресу доставки\n"
-                        "• персональный каталог и скидки\n\n"
-                        "Как подключить (3 шага, всё в этом чате):\n"
-                        "1. Зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/\n"
-                        "   В поле Redirect URI впишите: http://157.228.141.19:8080/callback\n"
-                        "   (если у вас свой домен — https://<домен>/callback)\n"
-                        "2. Пришлите секреты в этот чат одной командой:\n"
-                        "   /accounts set vkusvill <client_id> <client_secret>\n"
-                        "   Секреты будут сохранены в файле-профиле этого чата (в Telegram), "
-                        "на сервере они не хранятся.\n"
-                        "3. Затем /accounts connect vkusvill — бот пришлёт ссылку для входа.\n\n"
-                        "В личном кабинете ВкусВилл должен быть указан адрес доставки.\n"
-                        "Подробнее: /accounts help",
-                    )
+                    self.show_accounts(chat_id)
                 return
                 return
             if store in ("lenta", "лента"):
@@ -577,6 +576,9 @@ class GroceryBot:
             )
             return
 
+        self.show_accounts(chat_id)
+        return
+
         oa = p.get("oauth") or {}
         sec_line = ("секреты (client_id/secret): сохранены в этом чате и в Telegram"
                     if oa.get("client_id") and oa.get("client_secret") else
@@ -605,22 +607,72 @@ class GroceryBot:
         ]
         self.send(chat_id, "\n".join(lines))
 
+    def accounts_keyboard(self, chat_id: int):
+        p = self.profile(chat_id)
+        oa = p.get("oauth") or {}
+        has_keys = bool(oa.get("client_id") and oa.get("client_secret"))
+        authorized = self.oauth.is_authorized(chat_id)
+        rows = []
+        if not has_keys:
+            rows.append([{"text": "🔑 Ввести ключи ВкусВитл", "callback_data": "acc:vk_keys"}])
+        if authorized:
+            rows.append([{"text": "♻️ Отключить ВкусВилл", "callback_data": "acc:vk_logout"}])
+        elif has_keys:
+            rows.append([{"text": "🔗 Войти в ВкусВилл", "callback_data": "acc:vk_login"}])
+            rows.append([{"text": "🔑 Заменить ключи", "callback_data": "acc:vk_keys"}])
+        rows.append([{"text": "❓ Как это сделать", "callback_data": "acc:vk_help"}])
+        rows.append([{"text": "🔄 Обновить", "callback_data": "acc:refresh"}])
+        return {"inline_keyboard": rows}
+
+    def accounts_status_text(self, chat_id: int) -> str:
+        p = self.profile(chat_id)
+        oa = p.get("oauth") or {}
+        lines = ["Аккаунты магазинов:"]
+        if oa.get("client_id") and oa.get("client_secret"):
+            lines.append("• ВкусВилл: ключи сохранены (в этом чате), "
+                         f"вход {'выполнен' if self.oauth.is_authorized(chat_id) else 'не выполнен'}")
+        else:
+            lines.append("• ВкусВилл: ключи не заданы")
+        lines.append("• Лента: работает анонимно, авторизация не нужна")
+        return "\n".join(lines)
+
+    def show_accounts(self, chat_id: int, edit_message_id: int | None = None):
+        text = self.accounts_status_text(chat_id)
+        kb = self.accounts_keyboard(chat_id)
+        if edit_message_id:
+            try:
+                self.api.call_json("editMessageText", {"chat_id": chat_id, "message_id": edit_message_id,
+                                                       "text": text, "reply_markup": kb})
+                return
+            except Exception:
+                pass
+        self.send(chat_id, text, reply_markup=kb)
+
     def _delete_message(self, chat_id: int, message_id):
         try:
             self.api.call_json("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
         except Exception:
             pass
 
+    def _vk_start_login(self, chat_id: int):
+        try:
+            started = self.oauth.start_auth(chat_id)
+        except Exception as e:
+            self.send(chat_id, f"Не удалось начать вход: {e}")
+            return
+        kb = {"inline_keyboard": [[{"text": "🔗 Войти во ВкусВилл", "url": started["url"]}]]}
+        self.send(chat_id, "Нажмите кнопку и войдите в аккаунт ВкусВилл. После входа откроется "
+                           "страница «Готово» — вернитесь в чат и нажмите «Обновить».", reply_markup=kb)
+
     def cmd_vkusvill_setup(self, chat_id: int):
         """Start the step-by-step OAuth credentials dialog (client_id, then secret)."""
         self.setup_state[chat_id] = {"step": "client_id"}
         self.send(
             chat_id,
-            "Подключение ВкусВилл: шаг 1 из 2.\n"
-            "Пришлите client_id отдельным сообщением (без команды).\n\n"
+            "Шаг 1 из 2. Пришлите client_id одним сообщением.\n\n"
             "Где взять: зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/ "
-            "(Redirect URI: http://157.228.141.19:8080/callback). "
-            "client_id и client_secret приходят на почту, которую вы указывали при регистрации.",
+            "(Redirect URI: http://157.228.141.19:8080/callback) — client_id и client_secret "
+            "придут на почту, которую вы указывали при регистрации.",
         )
 
     def handle_setup_step(self, chat_id: int, msg: dict, text: str):
@@ -645,8 +697,7 @@ class GroceryBot:
             res = self.oauth.verify_client(cid, csec)
             self.setup_state.pop(chat_id, None)
             if res.get("ok"):
-                self.oauth.set_client(chat_id, cid, csec,
-                                      "http://157.228.141.19:8080/callback")
+                self.oauth.set_client(chat_id, cid, csec)
                 self.send(chat_id, "Креды подошли — сохранил их в профиле этого чата (в Telegram).\n"
                                    "Теперь: /accounts connect vkusvill")
             else:
@@ -682,30 +733,15 @@ class GroceryBot:
 
     def accounts_help_text(self) -> str:
         return (
-            "Как подключить аккаунт магазина:\n\n"
-            "ВкусВилл (OAuth 2.0 + PKCE):\n"
-            "• Без авторизации уже работают поиск товаров и создание ссылки на корзину.\n"
-            "• Авторизация нужна для точного наличия по вашему адресу и персонального каталога.\n"
-            "• Шаг 1: зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/\n"
-            "• Шаг 2: в поле Redirect URI впишите http://157.228.141.19:8080/callback\n"
-            "• Шаг 3: после регистрации получите на почту client_id и client_secret\n"
-            "• Шаг 4: пришлите секреты боту в этот чат:\n"
-            "  /accounts set vkusvill <client_id> <client_secret>\n"
-            "  Они сохранятся в файле-профиле чата (в Telegram) — на сервере секреты не хранятся.\n"
-            "• Шаг 5: задайте адрес доставки в личном кабинете ВкусВилл\n"
-            "• Шаг 6: /accounts connect vkusvill — бот пришлёт персональную ссылку для входа.\n"
-            "  После входа откроется страница «Готово» — вернитесь в чат.\n\n"
-            "Лента:\n"
-            "• Авторизация не требуется: поиск, остатки, рейтинг и создание корзины работают анонимно.\n"
-            "• Токен mct_... нужен только для чтения профиля (для закупок не требуется).\n\n"
-            "Что отправить боту:\n"
-            "• /accounts — проверить статус\n"
-            "• /accounts set vkusvill <client_id> <client_secret> — сохранить секреты (можно)\n"
-            "• /accounts_vkusvill_set — пошагово: бот спросит client_id и client_secret, проверит и сохранит\n"
-            "• /accounts connect vkusvill — получить ссылку для входа\n"
-            "• /accounts connect lenta — проверить требования Ленты\n"
-            "• /accounts code <URL> — если браузер не открыл страницу «Готово», пришлите полный URL после входа\n"
-            "• /accounts help — показать эту справку"
+            "Как подключить ВкусВилл (3 шага):\n"
+            "1. Зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/ — "
+            "в поле Redirect URI впишите http://157.228.141.19:8080/callback.\n"
+            "   client_id и client_secret придут на почту, указанную при регистрации.\n"
+            "2. В /accounts нажмите «🔑 Ввести ключи ВкусВилл» и пришлите по очереди client_id, потом secret. "
+            "Бот проверит их и сохранит в этот чат (в Telegram).\n"
+            "3. Нажмите «🔗 Войти в ВкусВилл» и войдите в аккаунт.\n\n"
+            "Лента работает анонимно — авторизация не нужна.\n"
+            "Без входа во ВкусВилл доступны поиск и корзина; вход добавляет наличие по адресу и скидки."
         )
 
     def cmd_triggers(self, chat_id: int, arg: str):
