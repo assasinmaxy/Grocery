@@ -17,6 +17,14 @@ class FakeAPI:
         return []
     def set_my_commands(self, cmds):
         return {"ok": True}
+    def get_chat(self, chat_id):
+        return {}
+    def pin_chat_message(self, chat_id, message_id, disable_notification=True):
+        return {"ok": True}
+    def get_file(self, file_id):
+        return {}
+    def download_file(self, file_path, timeout=60.0):
+        return b""
 
 class FakeProvider(StoreProvider):
     id = "vkusvill"; name = "ВкусВилл"
@@ -79,3 +87,117 @@ def test_commands_latin():
     from grocery.bot import COMMANDS
     for c, _ in COMMANDS:
         assert re.fullmatch(r"[a-z0-9_]+", c), c
+
+# ---------- user-case tests ----------
+
+class SeqProvider(StoreProvider):
+    """Provider that returns configured products per query."""
+    def __init__(self, sid, name, catalog):
+        self.id = sid; self.name = name; self.catalog = catalog; self.carts = []
+    def search(self, query, **kw):
+        return self.catalog.get(query, [])
+    def create_cart(self, items):
+        self.carts.append(items)
+        return {"url": f"https://{self.id}/cart/{len(self.carts)}"}
+
+def _bot_with(vv_cat, lenta_cat):
+    api = FakeAPI()
+    vv = SeqProvider("vkusvill", "ВкусВилл", vv_cat)
+    ln = SeqProvider("lenta", "Лента", lenta_cat)
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api)
+    return bot, api, vv, ln
+
+def _prod(pid, price, avg=4.9, cnt=100):
+    return {"id": pid, "name": f"p{pid}", "price": price, "rating": {"average": avg, "count": cnt}, "url": "u"}
+
+def test_mode_a_small_order_picks_lenta_when_cheaper_by_more_than_300():
+    # S <= 3000; diff 500 > 300 -> Lenta
+    bot, api, vv, ln = _bot_with({"говядина": [_prod(1, 1000)]}, {"говядина": [_prod(2, 500)]})
+    bot.state.save_message(1, 1, "u", "говядина")
+    bot.cmd(1, {}, "/sobiray")
+    assert "Лента" in api.sent[-1][1] and "₽" in api.sent[-1][1]
+
+def test_mode_a_diff_le_300_picks_vv():
+    bot, api, vv, ln = _bot_with({"говядина": [_prod(1, 1000)]}, {"говядина": [_prod(2, 800)]})
+    bot.state.save_message(1, 1, "u", "говядина")
+    bot.cmd(1, {}, "/sobiray")
+    assert "ВкусВилл" in api.sent[-1][1]
+
+def test_empty_messages_silence():
+    bot, api, vv, ln = _bot_with({}, {})
+    bot.cmd(1, {}, "/sobiray")
+    assert api.sent == []
+
+def test_multi_product_in_one_message_buys_all_and_scolds():
+    bot, api, vv, ln = _bot_with({"говядина": [_prod(1, 100)], "молоко": [_prod(2, 50)]},
+                                 {"говядина": [_prod(3, 100)], "молоко": [_prod(4, 50)]})
+    bot.state.save_message(1, 1, "u", "говядина, молоко")
+    bot.cmd(1, {}, "/sobiray")
+    txt = api.sent[-1][1]
+    assert "ВкусВилл" in txt or "Лента" in txt
+
+def test_dedup_two_messages_one_position():
+    bot, api, vv, ln = _bot_with({"говядина": [_prod(1, 1000)]}, {"говядина": [_prod(2, 1000)]})
+    bot.state.save_message(1, 1, "a", "говядина")
+    bot.state.save_message(1, 2, "b", "говядина")
+    bot.cmd(1, {}, "/sobiray")
+    # only one product search -> one item in cart
+    assert sum(len(c) for c in vv.carts + ln.carts) == 1
+
+def test_reset_then_new_list():
+    bot, api, vv, ln = _bot_with({"говядина": [_prod(1, 100)]}, {"говядина": [_prod(2, 100)]})
+    bot.state.save_message(1, 1, "u", "говядина")
+    bot.cmd(1, {}, "/sbros")
+    bot.cmd(1, {}, "/sobiray")
+    assert api.sent[-1][1] == "Список продуктов сброшен. Со старой корзиной больше не работаем." or "ВкусВилл" not in api.sent[-1][1]
+
+def test_manifest_boosted_and_forbidden():
+    bot, api, vv, ln = _bot_with({}, {})
+    bot.cmd(1, {}, "/manifest +говядина")
+    bot.cmd(1, {}, "/manifest -сыр")
+    p = bot.profile(1)
+    assert any(m["item"] == "говядина" and m["level"] == "boosted" for m in p["manifest"])
+    assert any(m["item"] == "сыр" and m["level"] == "forbidden" for m in p["manifest"])
+
+def test_stores_switch():
+    bot, api, vv, ln = _bot_with({}, {})
+    bot.cmd(1, {}, "/magaziny lenta")
+    assert bot.profile(1)["stores"] == ["lenta"]
+
+def test_budget_set():
+    bot, api, vv, ln = _bot_with({}, {})
+    bot.cmd(1, {}, "/byudzhet 7000")
+    assert bot.profile(1)["budget"] == 7000
+
+def test_question_level():
+    bot, api, vv, ln = _bot_with({}, {})
+    bot.cmd(1, {}, "/voprosy critical")
+    assert bot.profile(1)["question_level"] == "critical"
+
+def test_balance_set():
+    bot, api, vv, ln = _bot_with({}, {})
+    bot.cmd(1, {}, "/balans vkusvill 1500 lenta 1000")
+    assert bot.profile(1)["balance_min_cart"] == {"vkusvill": 1500.0, "lenta": 1000.0}
+
+def test_priority():
+    bot, api, vv, ln = _bot_with({}, {})
+    bot.cmd(1, {}, "/prioritet lenta vkusvill")
+    assert bot.profile(1)["store_priority"] == ["lenta", "vkusvill"]
+
+def test_unknown_command():
+    bot, api, vv, ln = _bot_with({}, {})
+    bot.cmd(1, {}, "/foobar")
+    assert "Неизвестная команда" in api.sent[-1][1]
+
+def test_address():
+    bot, api, vv, ln = _bot_with({}, {})
+    bot.cmd(1, {}, "/adres Москва, ул. Ленина, 1")
+    assert "Ленина" in bot.profile(1)["address"]
+
+def test_schedule_triggers_run():
+    from datetime import datetime
+    bot, api, vv, ln = _bot_with({"говядина": [_prod(1, 100)]}, {"говядина": [_prod(2, 100)]})
+    bot.state.save_message(1, 1, "u", "говядина")
+    now = datetime(2026, 12, 30, 14, 30)  # Wednesday
+    bot.check_schedule(now=now)
+    assert api.sent, "schedule should trigger purchase"

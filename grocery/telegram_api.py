@@ -100,3 +100,20 @@ class TelegramAPI:
 
     def set_my_commands(self, commands: List[dict]) -> dict:
         return self.call_json("setMyCommands", {"commands": commands})
+
+    def get_chat(self, chat_id) -> dict:
+        res = self.call("getChat", {"chat_id": chat_id})
+        return res.get("result") or {}
+
+    def pin_chat_message(self, chat_id, message_id: int, disable_notification: bool = True) -> dict:
+        return self.call_json("pinChatMessage", {"chat_id": chat_id, "message_id": message_id, "disable_notification": disable_notification})
+
+    def get_file(self, file_id: str) -> dict:
+        res = self.call("getFile", {"file_id": file_id})
+        return res.get("result") or {}
+
+    def download_file(self, file_path: str, timeout: float = 60.0) -> bytes:
+        url = f"{self.base}/file/bot{self.token}/{file_path}"
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return r.read()
+

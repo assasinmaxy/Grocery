@@ -44,6 +44,10 @@ class State:
         self.conn.execute("UPDATE messages SET deleted=1 WHERE chat_id=?", (chat_id,))
         self.conn.commit()
 
+    def chat_ids(self):
+        rows = self.conn.execute("SELECT DISTINCT chat_id FROM messages UNION SELECT DISTINCT chat_id FROM runs").fetchall()
+        return [r[0] for r in rows]
+
     def add_run(self, chat_id, trigger, status, mode=None, total=None, links=None, warnings=None) -> int:
         cur = self.conn.execute("INSERT INTO runs(chat_id,ts,trigger,status,mode,total,links,warnings) VALUES(?,?,?,?,?,?,?,?)",
             (chat_id, time.time(), trigger, status, mode, total, json.dumps(links or []), json.dumps(warnings or [])))

@@ -15,6 +15,10 @@ from .stores.lenta import LentaProvider
 
 # Telegram bot command names are limited to [a-z0-9_] (Latin). Use Russian
 # transliteration so the "/" menu looks Russian; Russian-typed aliases work too.
+class AuthError(RuntimeError):
+    """Raised when a store provider reports an authorization failure (401)."""
+
+
 COMMANDS = [
     ("sobiray", "Собрать корзины сейчас"),
     ("nastroyki", "Настройки чата"),
@@ -73,12 +77,36 @@ class GroceryBot:
         self.providers = providers or {"vkusvill": VkusVillProvider(), "lenta": LentaProvider()}
         self._offset = None
         self._me = None
+        self.pending: Dict[int, dict] = {}
 
     # ---------- profile ----------
     def profile(self, chat_id: int) -> dict:
         if chat_id not in self.profiles:
-            self.profiles[chat_id] = new_profile(chat_id)
+            loaded = self.load_profile(chat_id)
+            self.profiles[chat_id] = loaded or new_profile(chat_id)
         return self.profiles[chat_id]
+
+    def load_profile(self, chat_id: int) -> Optional[dict]:
+        """Read profile.yaml from the pinned profile message in the chat (PII stays in chat)."""
+        try:
+            chat = self.api.get_chat(chat_id)
+            pinned = chat.get("pinned_message") or {}
+            doc = pinned.get("document") or {}
+            file_id = doc.get("file_id")
+            if not file_id:
+                return None
+            info = self.api.get_file(file_id)
+            fp = info.get("file_path")
+            if not fp:
+                return None
+            content = self.api.download_file(fp)
+            data = from_yaml(content.decode("utf-8"))
+            data["chat_id"] = chat_id
+            data["profile_message_id"] = pinned.get("message_id")
+            data["profile_file_id"] = file_id
+            return data
+        except Exception:
+            return None
 
     def save_profile(self, chat_id: int, profile: dict):
         self.profiles[chat_id] = profile
@@ -89,6 +117,10 @@ class GroceryBot:
             if res.get("ok"):
                 profile["profile_message_id"] = res["result"]["message_id"]
                 profile["profile_file_id"] = res["result"].get("document", {}).get("file_id")
+                try:
+                    self.api.pin_chat_message(chat_id, profile["profile_message_id"])
+                except Exception:
+                    pass
         except Exception:
             traceback.print_exc()
 
@@ -194,6 +226,35 @@ class GroceryBot:
     def handle_callback(self, cq: dict):
         data = cq.get("data", "")
         chat_id = cq["message"]["chat"]["id"]
+        if data.startswith("choose:"):
+            sid = data.split(":", 1)[1]
+            pend = self.pending.pop(chat_id, None)
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            if pend and sid in pend["picks"]:
+                try:
+                    cart = self.providers[sid].create_cart(pend["picks"][sid])
+                    links, warnings = [], []
+                    if cart.get("url"):
+                        links.append((sid, cart["url"], pend["totals"][sid]))
+                    else:
+                        warnings.append(f"{self.providers[sid].name}: корзина не создана")
+                    self.send_run(chat_id, links, warnings, pend.get("mode", "A"), pend.get("S", 0), pend.get("trigger", "choose"))
+                except Exception as e:
+                    self.send(chat_id, f"Ошибка создания корзины: {e}")
+            return
+        if data.startswith("auth:"):
+            _, action, bad = data.split(":", 2)
+            self.pending.pop(chat_id, None)
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            if action == "wait":
+                self.send(chat_id, "Хорошо, повторю запуск через 1 час.")
+                self.schedule_retry(chat_id, 3600)
+            else:
+                p = self.profile(chat_id)
+                p["stores"] = [s for s in p["stores"] if s != bad] or list(p["stores"])
+                self.profiles[chat_id] = p
+                self.run_purchase(chat_id, trigger="auth_continue")
+            return
         if data.startswith("store:"):
             s = data.split(":", 1)[1]
             p = self.profile(chat_id)
@@ -303,18 +364,26 @@ class GroceryBot:
         # build full carts per store: pick cheapest matching product per wish
         totals: Dict[str, float] = {}
         picks: Dict[str, List[dict]] = {}
+        missing: Dict[str, List[str]] = {}
+        auth_failed: List[str] = []
         for sid in stores:
             prov = self.providers.get(sid)
             if not prov:
                 continue
             items = []
             total = 0.0
+            miss = []
             for w in wishes:
                 try:
                     res = prov.search(w.name, limit=10)
-                except Exception:
+                except Exception as e:
+                    if "401" in str(e):
+                        auth_failed.append(sid)
+                        miss.append(w.name)
+                        continue
                     res = []
                 if not res:
+                    miss.append(w.name)
                     continue
                 # rank by rating score then price
                 def key(c):
@@ -325,16 +394,42 @@ class GroceryBot:
                 price = best.get("price") or 0
                 qty = w.qty or 1
                 q = qty if w.weight is None else max(1, round(qty))
-                items.append({"id": best["id"], "q": q, "name": best.get("name"), "price": price, "url": best.get("url")})
+                items.append({"id": best["id"], "q": q, "name": best.get("name"), "price": price,
+                              "url": best.get("url"), "key": self._wish_key(w)})
                 total += price * q
             if items:
                 totals[sid] = total
                 picks[sid] = items
+            missing[sid] = miss
+
+        # 401 on one store: ask whether to continue with others or wait 1 hour
+        if auth_failed and len(auth_failed) == 1 and len(stores) > 1:
+            bad = auth_failed[0]
+            self.pending[chat_id] = {"kind": "auth", "bad": bad, "trigger": trigger}
+            kb = {"inline_keyboard": [[
+                {"text": f"Продолжить с {self.providers[stores[1]].name if stores[0]==bad else self.providers[bad].name}",
+                 "callback_data": f"auth:continue:{bad}"},
+                {"text": "Подождать 1 час и повторить", "callback_data": f"auth:wait:{bad}"}]]}
+            self.send(chat_id, f"ВкусВилл: ошибка авторизации (401). Продолжить с другим магазином или подождать 1 час и повторить?",
+                      reply_markup=kb)
+            return
+
         if not totals:
             self.send(chat_id, "Не удалось подобрать товары ни в одном магазине.")
             return
+        missing_all = all(bool(missing.get(s)) for s in stores if s in totals)
         # mode selection
         S = min(totals.values())
+        if missing_all and S <= p["switch_threshold"]:
+            lines = ["Полной корзины нет ни в одном магазине:"]
+            for sid in totals:
+                if missing.get(sid):
+                    lines.append(f"{self.providers[sid].name}: не нашлось — {', '.join(missing[sid])}")
+            kb = {"inline_keyboard": [[{"text": self.providers[sid].name, "callback_data": f"choose:{sid}"} for sid in totals]]}
+            self.pending[chat_id] = {"kind": "choose", "trigger": trigger, "picks": picks, "totals": totals,
+                                     "mode": "A", "S": S, "missing": missing}
+            self.send(chat_id, "\n".join(lines) + "\nВыберите магазин:", reply_markup=kb)
+            return
         if S <= p["switch_threshold"]:
             chosen, balanced = threshold_choice(totals, p.get("balance_diff_threshold", 300), default_store="vkusvill")
             mode = "A"
@@ -370,7 +465,7 @@ class GroceryBot:
                 if cart.get("url"):
                     links.append((sid, cart["url"], totals[sid]))
             else:
-                costs = {sid: {str(i): it["price"] * it["q"] for i, it in enumerate(picks[sid])} for sid in plan_stores}
+                costs = {sid: {str(it.get("key")): it["price"] * it["q"] for it in picks[sid]} for sid in plan_stores}
                 plan, active, sums = find_plan(plan_stores, costs, p["balance_min_cart"], p["store_priority"])
                 if plan is None:
                     sid = min(totals, key=lambda s: totals[s])
@@ -380,12 +475,10 @@ class GroceryBot:
                 else:
                     by_store = {s: [] for s in active}
                     for sid in plan_stores:
-                        for i, it in enumerate(picks[sid]):
-                            pos = str(i)
-                            if pos in plan:
-                                target = plan[pos]
-                                if target == sid:
-                                    by_store[target].append(it)
+                        for it in picks[sid]:
+                            k = str(it.get("key"))
+                            if plan.get(k) == sid:
+                                by_store[sid].append(it)
                     for sid in active:
                         try:
                             cart = self.providers[sid].create_cart(by_store[sid])
@@ -395,6 +488,11 @@ class GroceryBot:
                             warnings.append(f"{self.providers[sid].name}: ошибка корзины ({e})")
         self.send_run(chat_id, links, warnings, mode, S, trigger)
         self.update_manifest(chat_id, wishes)
+
+    @staticmethod
+    def _wish_key(w) -> str:
+        return "|".join([(w.name or "").lower(), str(w.weight), str(w.weight_unit), (w.brand or "").lower(),
+                         str(w.fat), str(w.max_price)])
 
     def update_manifest(self, chat_id: int, wishes):
         p = self.profile(chat_id)
@@ -422,7 +520,9 @@ class GroceryBot:
         now = now or dt.now()
         day = now.strftime("%a").lower()[:3]
         hm = now.strftime("%H:%M")
-        for chat_id, p in list(self.profiles.items()):
+        chat_ids = set(self.profiles.keys()) | set(self.state.chat_ids())
+        for chat_id in chat_ids:
+            p = self.profile(chat_id)
             sch = p.get("schedule") or {}
             if day in (sch.get("days") or []) and sch.get("time") == hm:
                 key = f"{chat_id}:{now.date()}:{hm}"
@@ -430,6 +530,18 @@ class GroceryBot:
                     continue
                 self._last_sched = key
                 self.run_purchase(chat_id, trigger="schedule")
+
+    def schedule_retry(self, chat_id: int, delay_seconds: int):
+        """Delayed re-run (used after 401 'wait 1 hour'). Uses a daemon timer thread."""
+        import threading
+
+        def _later():
+            self.run_purchase(chat_id, trigger="retry")
+
+        t = threading.Timer(delay_seconds, _later)
+        t.daemon = True
+        t.start()
+        return t
 
     def poll_forever(self):
         last_sched_check = 0.0
