@@ -456,21 +456,114 @@ class GroceryBot:
     def cmd_accounts(self, chat_id: int, arg: str):
         p = self.profile(chat_id)
         acc = p.setdefault("accounts", {})
-        lines = []
+        parts = (arg or "").strip().lower().split()
+
+        if parts and parts[0] in ("help", "помощь", "справка", "?"):
+            self.send(chat_id, self.accounts_help_text())
+            return
+
+        if parts and parts[0] in ("connect", "подключить"):
+            store = parts[1] if len(parts) > 1 else ""
+            if store in ("vkusvill", "вкусвилл", "вв", "vv"):
+                if acc.get("vkusvill"):
+                    self.send(chat_id, "ВкусВилл: аккаунт уже отмечен как подключённый. Статус: /accounts")
+                else:
+                    self.send(
+                        chat_id,
+                        "ВкусВилл — подключение OAuth:\n"
+                        "Сейчас автоматическая OAuth-авторизация через бота ещё не настроена на сервере.\n\n"
+                        "Что работает уже сейчас без авторизации:\n"
+                        "• поиск товаров и цен\n"
+                        "• создание ссылки на корзину\n\n"
+                        "Зачем нужна авторизация:\n"
+                        "• точное наличие по вашему адресу доставки\n"
+                        "• персональный каталог и скидки\n\n"
+                        "Как подключить (шаги):\n"
+                        "1. Зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/\n"
+                        "2. На почту придут client_id, client_secret, redirect_uri, scope\n"
+                        "3. В личном кабинете ВкусВилл укажите адрес доставки\n"
+                        "4. Не отправляйте секреты в общий чат — передайте их владельцу бота для записи в конфиг сервера\n\n"
+                        "Подробная справка: /accounts help",
+                    )
+                return
+            if store in ("lenta", "лента"):
+                self.send(
+                    chat_id,
+                    "Лента — авторизация не требуется.\n"
+                    "Поиск товаров, цены, рейтинг, остатки и создание ссылки на корзину работают анонимно.\n"
+                    "Токен mct_... нужен только для чтения профиля пользователя (для закупки он не обязателен).\n\n"
+                    "Подробная справка: /accounts help",
+                )
+                return
+            self.send(
+                chat_id,
+                "Укажите магазин:\n"
+                "• /accounts connect vkusvill — инструкция по подключению ВкусВилла\n"
+                "• /accounts connect lenta — статус авторизации Ленты\n"
+                "• /accounts help — подробная справка",
+            )
+            return
+
+        if parts and parts[0] not in ("status", "статус"):
+            self.send(
+                chat_id,
+                "Неизвестная подкоманда. Доступно:\n"
+                "• /accounts — статус аккаунтов\n"
+                "• /accounts help — как пройти авторизацию\n"
+                "• /accounts connect vkusvill — подключение ВкусВилла\n"
+                "• /accounts connect lenta — информация по Ленте",
+            )
+            return
+
+        lines = ["Статус аккаунтов магазинов:"]
         for sid, prov in self.providers.items():
             status = prov.check_auth() if hasattr(prov, "check_auth") else {"authorized": False}
             has = bool(acc.get(sid))
-            lines.append(f"{prov.name}: аккаунт {'есть' if has else 'не подключён'}, авторизация {'да' if status.get('authorized') else 'нет'}")
-        self.send(chat_id, "\n".join(lines) + "\nПодключение ВкусВилла: /accounts connect vkusvill (OAuth-ссылка придёт в личку владельцу).")
+            if sid == "lenta" and status.get("anonymous"):
+                lines.append(f"• {prov.name}: авторизация не нужна (работает анонимно)")
+            else:
+                lines.append(
+                    f"• {prov.name}: аккаунт {'есть' if has else 'не подключён'}, "
+                    f"авторизация {'да' if status.get('authorized') else 'нет'}"
+                )
+        lines += [
+            "",
+            "Команды:",
+            "• /accounts help — пошаговая инструкция по авторизации",
+            "• /accounts connect vkusvill — как подключить ВкусВилл",
+            "• /accounts connect lenta — нужна ли авторизация в Ленте",
+        ]
+        self.send(chat_id, "\n".join(lines))
+
+    def accounts_help_text(self) -> str:
+        return (
+            "Как настроить авторизацию в магазинах:\n\n"
+            "ВкусВилл:\n"
+            "• Без авторизации уже работают поиск товаров и создание ссылки на корзину.\n"
+            "• OAuth 2.0 + PKCE нужен для точного наличия по адресу и персонального каталога/скидок.\n"
+            "• Шаг 1: зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/\n"
+            "• Шаг 2: получите на почту client_id, client_secret, redirect_uri и scope\n"
+            "• Шаг 3: задайте адрес доставки в личном кабинете ВкусВилл\n"
+            "• Шаг 4: не присылайте секреты в общий чат — передайте их владельцу бота для добавления в конфиг сервера\n"
+            "• Автоматический OAuth-вход прямо в чате пока не включён.\n\n"
+            "Лента:\n"
+            "• Авторизация не требуется: поиск, остатки, рейтинг и создание корзины работают анонимно.\n"
+            "• Токен mct_... нужен только для чтения профиля (для закупок не требуется).\n\n"
+            "Что отправить боту:\n"
+            "• /accounts — проверить статус\n"
+            "• /accounts connect vkusvill — открыть инструкцию для ВкусВилла\n"
+            "• /accounts connect lenta — проверить требования Ленты\n"
+            "• /accounts help — показать эту справку"
+        )
 
     def cmd_triggers(self, chat_id: int, arg: str):
-        """Configure schedule: /triggery wed,sat 15:00  |  /triggery show"""
+        """Configure schedule: /triggers wed,sat 15:00  |  /triggers show"""
         p = self.profile(chat_id)
         if not arg or arg.strip().lower() == "show":
             sch = p.get("schedule") or {}
             self.send(chat_id, f"Расписание: {','.join(sch.get('days') or [])} в {sch.get('time')}. "
                                f"Команда: /collect. Предполёт: за {p.get('loved_product_preflight', {}).get('hours_before', 24)} ч. "
-                               f"Изменить: /triggery wed,sat 15:00")
+                               f"Изменить: /triggers wed,sat 15:00")
             return
         toks = arg.split()
         days = None

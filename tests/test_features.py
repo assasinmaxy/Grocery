@@ -102,6 +102,39 @@ def test_accounts_command():
     bot.cmd(1, {}, "/accounts")
     txt = api.sent[-1][1]
     assert "ВкусВилл" in txt and "Лента" in txt
+    assert "/accounts help" in txt and "/accounts connect vkusvill" in txt
+
+
+def test_accounts_help():
+    bot, api, _, _ = _bot()
+    bot.cmd(1, {}, "/accounts help")
+    txt = api.sent[-1][1]
+    assert "https://vkusvill.ru/oauth/registration/" in txt
+    assert "Лента" in txt and "анонимно" in txt
+    assert "/accounts connect vkusvill" in txt
+
+
+def test_accounts_connect_vkusvill_and_lenta():
+    bot, api, _, _ = _bot()
+    bot.cmd(1, {}, "/accounts connect vkusvill")
+    txt_vv = api.sent[-1][1]
+    assert "vkusvill.ru/oauth/registration/" in txt_vv
+    assert "не настроена" in txt_vv
+    assert "не отправляйте секреты" in txt_vv.lower()
+
+    bot.profile(1)["accounts"]["vkusvill"] = {"connected": True}
+    bot.cmd(1, {}, "/accounts connect vkusvill")
+    assert "уже отмечен как подключённый" in api.sent[-1][1]
+
+    bot.cmd(1, {}, "/accounts connect lenta")
+    assert "авторизация не требуется" in api.sent[-1][1].lower()
+
+    bot.cmd(1, {}, "/accounts connect")
+    assert "Укажите магазин" in api.sent[-1][1]
+
+    bot.cmd(1, {}, "/accounts foo")
+    assert "Неизвестная подкоманда" in api.sent[-1][1]
+    assert "/accounts help" in api.sent[-1][1]
 
 
 def test_preflight_sends_link_and_records():
