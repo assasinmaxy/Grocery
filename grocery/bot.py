@@ -11,7 +11,7 @@ from .rating import rating_score
 from .balance import threshold_choice, find_plan
 from .state import State
 from .stores.vkusvill import VkusVillProvider
-from .stores.lenta import LentaProvider
+from .stores.lenta import LentaProvider, geocode_address
 from .llm import LLMClient, LLMError
 from .oauth import OAuthConfig, OAuthManager, make_callback_server, DEFAULT_CALLBACK_PORT
 
@@ -336,10 +336,25 @@ class GroceryBot:
 
     def help_text(self) -> str:
         return (
-            "Я собираю продукты в выбранных магазинах по вашим сообщениям.\n"
-            "Пишите по одному продукту в сообщении, например: говядина.\n"
-            "Запуск происходит по расписанию, по кнопке Собрать сейчас или по слову Собирай.\n"
-            "Все параметры можно менять в разделе Настройки."
+            "Инструкция по меню бота\n\n"
+            "Сбор продуктов:\n"
+            "- Пишите продукты в чат по одному в сообщении (например: говядина).\n"
+            "- Кнопка «Собрать сейчас» (или слово Собирай) сразу собирает корзины и присылает ссылки.\n"
+            "- «Очистить список продуктов» удаляет только накопленные пожелания; настройки и аккаунты сохраняются.\n\n"
+            "Раздел «Настройки»:\n"
+            "- Магазины — включить или выключить ВкусВилл и Ленту.\n"
+            "- Приоритет магазинов — выбрать основной магазин.\n"
+            "- Бюджет — лимит на закупку (при превышении бот предупредит, но корзину соберёт).\n"
+            "- Порог разделения корзин — сумма, выше которой заказ может делиться между магазинами.\n"
+            "- Разница для разделения — минимальная разница между корзинами, чтобы имело смысл делить заказ.\n"
+            "- Минимум корзины при разделении — нижняя граница суммы для каждого магазина.\n"
+            "- Расписание — дни и время автоматической сборки.\n"
+            "- Уровень вопросов — сколько уточнений задавать (все, важные, критичные).\n"
+            "- Манифест предпочтений — просмотр, добавление и удаление приоритетных и запрещённых продуктов.\n"
+            "- Адрес доставки — ввод адреса и выбор ближайшего магазина Ленты (из 5 вариантов).\n\n"
+            "Раздел «Аккаунты магазинов»:\n"
+            "- ВкусВилл — ввод ключей, вход через браузер и отключение.\n"
+            "- Лента работает анонимно и вход не требует."
         )
 
     def show_help(self, chat_id: int, edit_message_id: int | None = None):
@@ -505,32 +520,125 @@ class GroceryBot:
         rows.append(self._back_row("menu:settings"))
         return self._render(chat_id, f"Уровень уточняющих вопросов: {cur}", {"inline_keyboard": rows}, edit_message_id)
 
-    def show_manifest(self, chat_id: int, edit_message_id: int | None = None):
+    def manifest_text(self, chat_id: int) -> str:
         p = self.profile(chat_id)
         items = p.get("manifest") or []
-        if not items:
-            text = "Манифест предпочтений пуст."
-        else:
-            text = "Манифест предпочтений:\n" + "\n".join(f"- {m['level']}: {m['item']}" for m in items[-20:])
+        can = [m["item"] for m in items if m.get("level") == "boosted"]
+        cannot = [m["item"] for m in items if m.get("level") == "forbidden"]
+        ok = [m["item"] for m in items if m.get("level") not in ("boosted", "forbidden")]
+        return (
+            "Манифест предпочтений:\n"
+            f"Можно: {', '.join(can) if can else '—'}\n"
+            f"Нельзя: {', '.join(cannot) if cannot else '—'}\n"
+            f"Подходит: {', '.join(ok) if ok else '—'}"
+        )
+
+    def set_manifest_item(self, chat_id: int, item: str, level: str):
+        """Add or move an item to `level`, removing any previous entry with the same name."""
+        name = (item or "").strip()
+        if not name:
+            return
+        p = self.profile(chat_id)
+        items = p.setdefault("manifest", [])
+        low = name.lower()
+        p["manifest"] = [m for m in items if (m.get("item") or "").strip().lower() != low]
+        p["manifest"].append({"item": name, "level": level})
+        self.save_profile(chat_id, p)
+
+    def show_manifest(self, chat_id: int, edit_message_id: int | None = None):
         rows = [
-            [{"text": "Добавить в приоритет", "callback_data": "ask:manifest_boost"}],
-            [{"text": "Запретить продукт", "callback_data": "ask:manifest_forbid"}],
+            [{"text": "Посмотреть манифест", "callback_data": "man:view"}],
+            [{"text": "Добавить в Можно", "callback_data": "ask:manifest_boost"}],
+            [{"text": "Добавить в Нельзя", "callback_data": "ask:manifest_forbid"}],
+            [{"text": "Удалить поштучно", "callback_data": "man:edit"}],
             [{"text": "Очистить манифест", "callback_data": "man:reset"}],
             self._back_row("menu:settings"),
         ]
-        return self._render(chat_id, text, {"inline_keyboard": rows}, edit_message_id)
+        return self._render(chat_id, self.manifest_text(chat_id), {"inline_keyboard": rows}, edit_message_id)
+
+    def show_manifest_edit(self, chat_id: int, edit_message_id: int | None = None, page: int = 0):
+        p = self.profile(chat_id)
+        items = p.get("manifest") or []
+        if not items:
+            return self.show_info(chat_id, "Манифест пуст — удалять нечего.", edit_message_id=edit_message_id, back="menu:manifest")
+        lvl_ru = {"boosted": "можно", "forbidden": "нельзя", "normal": "подходит"}
+        per_page = 12
+        start = max(0, page) * per_page
+        chunk = items[start:start + per_page]
+        rows = [
+            [{"text": f"Удалить: {m.get('item')} ({lvl_ru.get(m.get('level'), 'подходит')})",
+              "callback_data": f"man:del:{start + i}"}]
+            for i, m in enumerate(chunk)
+        ]
+        nav = []
+        if page > 0:
+            nav.append({"text": "Предыдущие", "callback_data": f"man:edit:{page - 1}"})
+        if start + per_page < len(items):
+            nav.append({"text": "Следующие", "callback_data": f"man:edit:{page + 1}"})
+        if nav:
+            rows.append(nav)
+        rows.append(self._back_row("menu:manifest"))
+        return self._render(chat_id, "Нажмите на пункт, чтобы удалить его:", {"inline_keyboard": rows}, edit_message_id)
 
     def show_address(self, chat_id: int, edit_message_id: int | None = None):
         p = self.profile(chat_id)
         cur = p.get("address") or "не задан"
+        hub_name = p.get("lenta_hub_name") or "не выбран (центр Москвы по умолчанию)"
         rows = [
             [{"text": "Ввести адрес", "callback_data": "ask:address"}],
+            [{"text": "Выбрать магазин Ленты", "callback_data": "addr:pick_lenta"}],
             self._back_row("menu:settings"),
         ]
         return self._render(
             chat_id,
             f"Адрес доставки: {cur}\n"
-            "Пока сохраняется в профиле чата; для точного наличия во ВкусВилле укажите адрес в ЛК ВкусВилла.",
+            f"Магазин Ленты: {hub_name}\n"
+            "Для точного наличия во ВкусВилле укажите адрес в ЛК ВкусВилла.",
+            {"inline_keyboard": rows},
+            edit_message_id,
+        )
+
+    def show_lenta_hubs(self, chat_id: int, edit_message_id: int | None = None):
+        p = self.profile(chat_id)
+        address = (p.get("address") or "").strip()
+        prov = self.providers.get("lenta")
+        if not prov or not hasattr(prov, "resolve_hubs"):
+            return self.show_info(chat_id, "Выбор магазина Ленты недоступен.", edit_message_id=edit_message_id, back="menu:address")
+        lat, lon = p.get("lenta_lat"), p.get("lenta_lon")
+        if lat is None or lon is None:
+            if not address:
+                return self.show_info(chat_id, "Сначала введите адрес доставки.", edit_message_id=edit_message_id, back="menu:address")
+            coords = geocode_address(address)
+            if not coords:
+                return self.show_info(
+                    chat_id,
+                    "Не удалось определить координаты по этому адресу. Уточните адрес (город, улица, дом).",
+                    edit_message_id=edit_message_id,
+                    back="menu:address",
+                )
+            lat, lon = coords
+            p["lenta_lat"], p["lenta_lon"] = lat, lon
+            self.save_profile(chat_id, p)
+        try:
+            hubs = prov.resolve_hubs(lat, lon, limit=5)
+        except Exception:
+            hubs = []
+        if not hubs:
+            return self.show_info(
+                chat_id,
+                "Не удалось найти ближайшие магазины Ленты по этому адресу.",
+                edit_message_id=edit_message_id,
+                back="menu:address",
+            )
+        self.pending[chat_id] = {"kind": "lenta_hubs", "hubs": {str(h["store_id"]): h for h in hubs}}
+        rows = [
+            [{"text": h["label"][:64], "callback_data": f"lenta_hub:{h['store_id']}"}]
+            for h in hubs
+        ]
+        rows.append(self._back_row("menu:address"))
+        return self._render(
+            chat_id,
+            f"Ближайшие магазины Ленты для адреса «{address or 'координаты чата'}».\nВыберите подходящий:",
             {"inline_keyboard": rows},
             edit_message_id,
         )
@@ -639,12 +747,52 @@ class GroceryBot:
             self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self.show_questions(chat_id, mid)
             return
+        if data == "man:view":
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            self.show_info(chat_id, self.manifest_text(chat_id), edit_message_id=mid, back="menu:manifest")
+            return
+        if data == "man:edit" or data.startswith("man:edit:"):
+            page = int(data.split(":", 2)[2]) if data.count(":") == 2 else 0
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            self.show_manifest_edit(chat_id, edit_message_id=mid, page=page)
+            return
+        if data.startswith("man:del:"):
+            idx = int(data.split(":", 2)[2])
+            p = self.profile(chat_id)
+            items = p.get("manifest") or []
+            if 0 <= idx < len(items):
+                items.pop(idx)
+                p["manifest"] = items
+                self.save_profile(chat_id, p)
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            if items:
+                self.show_manifest_edit(chat_id, edit_message_id=mid, page=0)
+            else:
+                self.show_manifest(chat_id, mid)
+            return
         if data == "man:reset":
             p = self.profile(chat_id)
             p["manifest"] = []
             self.save_profile(chat_id, p)
             self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self.show_manifest(chat_id, mid)
+            return
+        if data == "addr:pick_lenta":
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            self.show_lenta_hubs(chat_id, edit_message_id=mid)
+            return
+        if data.startswith("lenta_hub:"):
+            sid = data.split(":", 1)[1]
+            pend = self.pending.get(chat_id) or {}
+            hub = (pend.get("hubs") or {}).get(sid) if pend.get("kind") == "lenta_hubs" else None
+            p = self.profile(chat_id)
+            p["lenta_store_id"] = int(sid)
+            if hub:
+                p["lenta_hub_name"] = hub.get("label")
+            self.pending.pop(chat_id, None)
+            self.save_profile(chat_id, p)
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            self.show_address(chat_id, edit_message_id=mid)
             return
         if data.startswith("ask:"):
             self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
@@ -728,7 +876,15 @@ class GroceryBot:
         p = self.profile(chat_id)
         if arg:
             p["address"] = arg
+            p.pop("lenta_lat", None)
+            p.pop("lenta_lon", None)
+            p.pop("lenta_store_id", None)
+            p.pop("lenta_hub_name", None)
             self.save_profile(chat_id, p)
+            prov = self.providers.get("lenta")
+            if prov and hasattr(prov, "resolve_hubs"):
+                self.show_lenta_hubs(chat_id)
+                return
         self.show_address(chat_id)
 
     def cmd_set_number(self, chat_id: int, key: str, arg: str, label: str):
@@ -930,8 +1086,16 @@ class GroceryBot:
             p = self.profile(chat_id)
             if kind == "address":
                 p["address"] = value
+                p.pop("lenta_lat", None)
+                p.pop("lenta_lon", None)
+                p.pop("lenta_store_id", None)
+                p.pop("lenta_hub_name", None)
                 self.save_profile(chat_id, p)
-                self.show_address(chat_id, edit_message_id=menu_mid)
+                prov = self.providers.get("lenta")
+                if prov and hasattr(prov, "resolve_hubs"):
+                    self.show_lenta_hubs(chat_id, edit_message_id=menu_mid)
+                else:
+                    self.show_address(chat_id, edit_message_id=menu_mid)
             elif kind == "budget":
                 try:
                     p["budget"] = float(value.replace(",", "."))
@@ -966,12 +1130,10 @@ class GroceryBot:
                 if menu_mid:
                     self.show_triggers(chat_id, edit_message_id=menu_mid)
             elif kind == "manifest_boost":
-                p["manifest"].append({"item": value, "level": "boosted"})
-                self.save_profile(chat_id, p)
+                self.set_manifest_item(chat_id, value, "boosted")
                 self.show_manifest(chat_id, edit_message_id=menu_mid)
             elif kind == "manifest_forbid":
-                p["manifest"].append({"item": value, "level": "forbidden"})
-                self.save_profile(chat_id, p)
+                self.set_manifest_item(chat_id, value, "forbidden")
                 self.show_manifest(chat_id, edit_message_id=menu_mid)
             return
 
@@ -1044,12 +1206,12 @@ class GroceryBot:
         if arg:
             low = arg.lower()
             if low.startswith("+"):
-                p["manifest"].append({"item": arg[1:].strip(), "level": "boosted"})
+                self.set_manifest_item(chat_id, arg[1:].strip(), "boosted")
             elif low.startswith("-"):
-                p["manifest"].append({"item": arg[1:].strip(), "level": "forbidden"})
+                self.set_manifest_item(chat_id, arg[1:].strip(), "forbidden")
             elif low == "reset":
                 p["manifest"] = []
-            self.save_profile(chat_id, p)
+                self.save_profile(chat_id, p)
         self.show_manifest(chat_id)
 
     def maybe_trigger(self, chat_id: int, text: str, msg: dict):
@@ -1109,14 +1271,21 @@ class GroceryBot:
             return None
 
     def _apply_chat_token(self, chat_id: int):
-        """Use the chat's VV OAuth token (if connected) for this run."""
+        """Use the chat's VV OAuth token and chosen Lenta hub (if configured) for this run."""
         prov = self.providers.get("vkusvill")
-        if not prov or not hasattr(prov, "set_token"):
-            return
-        tok = self.oauth.load_tokens(chat_id)
-        token = tok.get("access_token") if tok else None
-        if token:
-            prov.set_token(token)
+        if prov and hasattr(prov, "set_token"):
+            tok = self.oauth.load_tokens(chat_id)
+            token = tok.get("access_token") if tok else None
+            if token:
+                prov.set_token(token)
+        lenta = self.providers.get("lenta")
+        if lenta and hasattr(lenta, "set_location"):
+            p = self.profile(chat_id)
+            lenta.set_location(
+                store_id=p.get("lenta_store_id"),
+                latitude=p.get("lenta_lat"),
+                longitude=p.get("lenta_lon"),
+            )
 
     def run_purchase(self, chat_id: int, trigger: str = "command"):
         self._apply_chat_token(chat_id)

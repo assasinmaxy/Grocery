@@ -191,3 +191,94 @@ def test_diff_setting_and_all_buttons_present():
 
     bot.handle_callback({"id": "d", "data": "num:balance_diff_threshold:500", "message": {"chat": {"id": 1}, "message_id": 10}})
     assert bot.profile(1)["balance_diff_threshold"] == 500.0
+
+
+def test_manifest_view_update_and_delete_item():
+    bot, api, _, _ = _bot()
+    bot.profile(1)["manifest"] = [
+        {"item": "молоко", "level": "normal"},
+        {"item": "сыр", "level": "boosted"},
+    ]
+    # view format: Можно / Нельзя / Подходит
+    bot.handle_callback({"id": "v", "data": "man:view", "message": {"chat": {"id": 1}, "message_id": 10}})
+    txt = api.edited[-1][1]
+    assert "Можно: сыр" in txt
+    assert "Нельзя: —" in txt
+    assert "Подходит: молоко" in txt
+
+    # moving existing item "молоко" from normal -> forbidden removes it from normal
+    bot.set_manifest_item(1, "Молоко", "forbidden")
+    txt2 = bot.manifest_text(1)
+    assert "Нельзя: Молоко" in txt2
+    assert "Подходит: —" in txt2
+    assert len([m for m in bot.profile(1)["manifest"] if m["item"].lower() == "молоко"]) == 1
+
+    # per-item delete UI
+    bot.handle_callback({"id": "e", "data": "man:edit", "message": {"chat": {"id": 1}, "message_id": 10}})
+    kb = api.edited[-1][2]
+    del_btns = [b for row in kb["inline_keyboard"] for b in row if b["callback_data"].startswith("man:del:")]
+    assert len(del_btns) == 2
+    assert any("Удалить: сыр (можно)" in b["text"] for b in del_btns)
+    assert any("Удалить: Молоко (нельзя)" in b["text"] for b in del_btns)
+
+    # delete first item (сыр)
+    bot.handle_callback({"id": "d1", "data": "man:del:0", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert len(bot.profile(1)["manifest"]) == 1
+    assert bot.profile(1)["manifest"][0]["item"] == "Молоко"
+
+
+def test_lenta_hub_selection_from_address(monkeypatch):
+    from grocery.stores.lenta import LentaProvider, format_hub_label, geocode_address
+    import json
+
+    # format helper
+    assert format_hub_label({"format": "hyper", "address": "Москва, 7-я Кожуховская 9"}) == "Гипер Лента 7-я Кожуховская 9"
+    assert format_hub_label({"format": "super", "address": "Москва, Овчинниковская наб., 22"}) == "Супер Лента Овчинниковская наб., 22"
+
+    # geocode helper with fake response
+    class R:
+        def read(self): return json.dumps([{"lat": "55.75", "lon": "37.61"}]).encode()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    monkeypatch.setattr("grocery.stores.lenta.urllib.request.urlopen", lambda req, timeout=15: R())
+    assert geocode_address("Москва, Тверская 1") == (55.75, 37.61)
+
+    # resolve_hubs sorts food hubs before alco/zoo and caps to 5
+    class FakeClient:
+        def call_tool(self, name, args):
+            return {"data": {"hubs": [
+                {"storeId": 1, "format": "alco", "address": "Москва, ул. 1", "distance": 100},
+                {"storeId": 2, "format": "super", "address": "Москва, ул. 2", "distance": 500},
+                {"storeId": 3, "format": "hyper", "address": "Москва, ул. 3", "distance": 1200},
+                {"storeId": 4, "format": "econom", "address": "Москва, ул. 4", "distance": 1500},
+                {"storeId": 5, "format": "mm", "address": "Москва, ул. 5", "distance": 1800},
+                {"storeId": 6, "format": "dy", "address": "Москва, ул. 6", "distance": 2000},
+            ]}}
+    ln = LentaProvider(client=FakeClient())
+    hubs = ln.resolve_hubs(55.75, 37.61, limit=5)
+    assert len(hubs) == 5
+    assert hubs[0]["store_id"] == 2 and hubs[0]["label"].startswith("Супер Лента")
+    assert all(h["format"] != "alco" for h in hubs)
+
+    # bot flow: enter address -> shows 5 hub buttons -> click hub -> saved & applied
+    api = FakeAPI()
+    vv = SeqProvider("vkusvill", "ВкусВилл", {})
+    bot = GroceryBot(token="x", db_path=":memory:", api=api, providers={"vkusvill": vv, "lenta": ln})
+    monkeypatch.setattr("grocery.bot.geocode_address", lambda addr: (55.75, 37.61))
+    bot.cmd_address(1, "Москва, Тверская 1")
+    kb = api.markups[-1]
+    hub_btns = [b for row in kb["inline_keyboard"] for b in row if b["callback_data"].startswith("lenta_hub:")]
+    assert len(hub_btns) == 5
+    bot.handle_callback({"id": "h", "data": "lenta_hub:3", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["lenta_store_id"] == 3
+    assert "Гипер Лента" in bot.profile(1)["lenta_hub_name"]
+    bot._apply_chat_token(1)
+    assert ln.store_id == 3
+
+
+def test_help_is_menu_manual():
+    bot, api, _, _ = _bot()
+    txt = bot.help_text()
+    for section in ("Инструкция по меню бота", "Собрать сейчас", "Настройки", "Аккаунты магазинов",
+                    "Очистить список продуктов", "Манифест предпочтений", "Адрес доставки"):
+        assert section in txt, section
