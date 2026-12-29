@@ -8,6 +8,10 @@ class LentaProvider(StoreProvider):
     name = "Лента"
     url = "https://mcp.lenta.com/mcp"
 
+    # Москва по умолчанию, если координаты не заданы в профиле
+    DEFAULT_LAT = 55.751244
+    DEFAULT_LON = 37.618423
+
     def __init__(self, client: Optional[MCPClient] = None, store_id: Optional[int] = None,
                  latitude: Optional[float] = None, longitude: Optional[float] = None):
         self.client = client or MCPClient(self.url)
@@ -22,6 +26,9 @@ class LentaProvider(StoreProvider):
         elif self.latitude is not None and self.longitude is not None:
             d["latitude"] = self.latitude
             d["longitude"] = self.longitude
+        else:
+            d["latitude"] = self.DEFAULT_LAT
+            d["longitude"] = self.DEFAULT_LON
         return d
 
     def search(self, query: str, page: int = 1, **filters) -> List[Dict[str, Any]]:
