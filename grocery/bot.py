@@ -119,10 +119,6 @@ class GroceryBot:
                     self._delete_message(chat_id, old_pid)
                 profile["profile_message_id"] = res["result"]["message_id"]
                 profile["profile_file_id"] = res["result"].get("document", {}).get("file_id")
-                try:
-                    self.api.pin_chat_message(chat_id, profile["profile_message_id"])
-                except Exception:
-                    pass
         except Exception:
             traceback.print_exc()
 

@@ -880,6 +880,16 @@ def test_bot_main_with_token_and_callback_disabled(monkeypatch):
     bot_mod.main()
 
 
+def test_save_profile_does_not_pin_message():
+    api = _FakeAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    p = bot.profile(1)
+    p["budget"] = 4500
+    bot.save_profile(1, p)
+    assert api.pinned == []
+    assert p["profile_message_id"] is not None
+
+
 def test_llm_helper_methods_and_headers(monkeypatch):
     client = LLMClient(api_key="k")
     monkeypatch.setattr(client, "chat", lambda *a, **k: '[{"name":"сыр","qty":1,"unit":"шт","source_message_id":1}]')
