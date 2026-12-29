@@ -130,8 +130,10 @@ def test_schedule_two_chats_independent_dedup():
         bot.state.save_message(cid, 1, "u", "говядина")
     now = datetime(2026, 12, 30, 14, 30)
     bot.check_schedule(now=now)
+    # 1 run message per chat (fake _prod 'p1' is a low-relevance stub so it also sends 1 question card per chat)
+    run_msgs = [item[1] for item in api.sent if "₽ —" in item[1]]
+    assert len(run_msgs) == 2
     n = len(api.sent)
-    assert n == 2
     bot.check_schedule(now=now)
     assert len(api.sent) == n
 

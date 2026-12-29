@@ -1,6 +1,6 @@
 """Minimal MCP-over-HTTP JSON-RPC client."""
 from __future__ import annotations
-import json, urllib.request, urllib.error
+import json, re, time, urllib.request, urllib.error
 from typing import Any, Dict, Optional
 
 class MCPError(RuntimeError):
@@ -22,16 +22,28 @@ class MCPClient:
         h = dict(self.headers)
         if self._session_id:
             h["Mcp-Session-Id"] = self._session_id
-        req = urllib.request.Request(self.url, data=json.dumps(payload).encode(), headers=h)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                sid = r.headers.get("Mcp-Session-Id")
-                if sid:
-                    self._session_id = sid
-                body = r.read().decode()
-        except urllib.error.HTTPError as e:
-            body = e.read().decode(errors="ignore")
-            raise MCPError(f"HTTP {e.code}: {body[:300]}") from e
+        data = json.dumps(payload).encode()
+        body = ""
+        for attempt in range(4):
+            req = urllib.request.Request(self.url, data=data, headers=h)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    sid = r.headers.get("Mcp-Session-Id")
+                    if sid:
+                        self._session_id = sid
+                    body = r.read().decode()
+                break
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode(errors="ignore")
+                if e.code == 429 and attempt < 3:
+                    ra = e.headers.get("Retry-After") if e.headers else None
+                    try:
+                        wait = float(ra) if ra else (0.8 * (2 ** attempt))
+                    except ValueError:
+                        wait = 0.8 * (2 ** attempt)
+                    time.sleep(min(wait, 5.0))
+                    continue
+                raise MCPError(f"HTTP {e.code}: {err_body[:300]}") from e
         # SSE framing
         if body.lstrip().startswith("data:"):
             lines = [re.sub(r"^data:\s*", "", l) for l in body.splitlines() if l.startswith("data:")]

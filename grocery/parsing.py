@@ -9,7 +9,8 @@ DEFAULT_UNITS = {"весовой": "кг", "жидкий": "л", "штучный
 PACK_RE = re.compile(r"(?P<value>\d+(?:[.,]\d+)?)\s*(?P<unit>кг|г|гр|л|мл|шт|уп|упак\w*|пач\w*|бут\w*)", re.I)
 QTY_RE = re.compile(r"(?P<value>\d+)\s*(?:шт|уп|упак\w*|пач\w*)\b", re.I)
 FAT_RE = re.compile(r"(?P<value>\d+(?:[.,]\d+)?)\s*%")
-PRICE_RE = re.compile(r"(?:до|не\s+дороже|максимум|max)\s*(?P<value>\d+(?:[.,]\d+)?)\s*(?:₽|руб\w*|р\.?)?", re.I)
+PRICE_RE = re.compile(r"\b(?:до|не\s+дороже|максимум|max)\s*(?P<value>\d+(?:[.,]\d+)?)\s*(?:₽|руб\w*|р\.?)?", re.I)
+CHEAP_RE = re.compile(r"\b(?:недорог\w*|подешевл\w*|дешев\w*|бюджетн\w*)\b", re.I)
 MULTI_SPLIT_RE = re.compile(r"\s*(?:,|;|\s+и\s+)\s*", re.I)
 BRAND_WORDS = {"простоквашино", "домик", "в", "деревне", "савушкин", "первым", "делом", "искренне", "ваш"}
 
@@ -25,6 +26,7 @@ class Wish:
     max_price: Optional[float] = None
     allow_substitute: bool = True
     only_exact: bool = False
+    prefer_cheap: bool = False
     multi_product: bool = False
     unclear: bool = False
     text: str = ""
@@ -45,10 +47,12 @@ def parse_wish(text: str, source_message_id: int | None = None, author: str | No
     w = Wish(name=raw, text=raw, source_message_id=source_message_id, author=author)
 
     # extras
-    if "не дороже" in low or "до " in low or "максимум" in low or "max" in low:
+    if re.search(r"\b(?:не\s+дороже|до|максимум|max)\s+\d", low):
         m = PRICE_RE.search(raw)
         if m:
             w.max_price = _num(m.group("value"))
+    if CHEAP_RE.search(raw):
+        w.prefer_cheap = True
     m = FAT_RE.search(raw)
     if m:
         w.fat = _num(m.group("value"))
@@ -82,13 +86,14 @@ def parse_wish(text: str, source_message_id: int | None = None, author: str | No
     words = [t for t in re.split(r"\s+", raw) if t]
     if words and words[0][:1].isupper() and len(words) > 1:
         w.brand = words[0].strip(",.;")
-    # name cleanup: remove quantity/price/fat fragments
+    # name cleanup: remove quantity/price/fat fragments using word boundaries
     name = raw
     name = PRICE_RE.sub("", name)
     name = PACK_RE.sub("", name)
     name = QTY_RE.sub("", name)
     name = FAT_RE.sub("", name)
-    for phrase in ("можно аналог", "только это", "не дороже", "до"):
+    name = CHEAP_RE.sub("", name)
+    for phrase in (r"\bможно\s+аналог\b", r"\bтолько\s+это(?:т)?\b", r"\bбез\s+замен\b", r"\bне\s+дороже\b", r"\bдо\b"):
         name = re.sub(phrase, "", name, flags=re.I)
     name = re.sub(r"\s+", " ", name).strip(" ,.;-")
     if w.brand and name.lower().startswith(w.brand.lower()):

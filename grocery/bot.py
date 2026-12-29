@@ -7,6 +7,7 @@ from typing import Dict, List, Optional
 from .telegram_api import TelegramAPI
 from .profile import new_profile, to_yaml, from_yaml
 from .parsing import parse_messages, dedupe_wishes
+from .ranking import rank_candidates, compute_order_qty
 from .rating import rating_score
 from .balance import threshold_choice, find_plan
 from .state import State
@@ -66,6 +67,7 @@ class GroceryBot:
         self._offset = None
         self._me = None
         self.pending: Dict[int, dict] = {}
+        self.pending_questions: Dict[int, Dict[str, dict]] = {}
         self.last_cart: Dict[int, dict] = {}
         self.setup_state: Dict[int, dict] = {}
         self._last_sched: Dict[int, str] = {}
@@ -646,6 +648,13 @@ class GroceryBot:
         data = cq.get("data", "")
         chat_id = cq["message"]["chat"]["id"]
         mid = cq["message"]["message_id"]
+        if data.startswith("q:"):
+            # q:<qid>:<yes|no|alt>
+            parts = data.split(":")
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            if len(parts) >= 3:
+                self._handle_question_action(chat_id, mid, parts[1], parts[2])
+            return
         if data.startswith("acc:"):
             action = data.split(":", 1)[1]
             self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
@@ -1286,6 +1295,22 @@ class GroceryBot:
                 longitude=p.get("lenta_lon"),
             )
 
+    def _update_progress(self, chat_id: int, progress_mid: Optional[int], text: str) -> Optional[int]:
+        """Update a single transient progress message (no LLM)."""
+        if progress_mid is None:
+            try:
+                res = self.api.call_json("sendMessage", {"chat_id": chat_id, "text": text})
+                if isinstance(res, dict) and res.get("message_id"):
+                    return res["message_id"]
+            except Exception:
+                return None
+            return None
+        try:
+            self.api.call_json("editMessageText", {"chat_id": chat_id, "message_id": progress_mid, "text": text})
+        except Exception:
+            pass
+        return progress_mid
+
     def run_purchase(self, chat_id: int, trigger: str = "command"):
         self._apply_chat_token(chat_id)
         self.llm_calls = 0
@@ -1294,6 +1319,15 @@ class GroceryBot:
         msgs = self.state.get_messages(chat_id)
         if not msgs:
             return  # no messages — silence
+        progress_mid = self._update_progress(chat_id, None, "Сборка корзины: разбор списка...")
+        try:
+            return self._run_purchase_inner(chat_id, trigger, p, msgs, progress_mid, llm_warnings)
+        finally:
+            if progress_mid is not None:
+                self._delete_message(chat_id, progress_mid)
+
+    def _run_purchase_inner(self, chat_id: int, trigger: str, p: dict, msgs: list,
+                            progress_mid: Optional[int], llm_warnings: List[str]):
         det_wishes = parse_messages(msgs)
         complex_msgs = [
             m for m in msgs
@@ -1319,11 +1353,11 @@ class GroceryBot:
         if not wishes:
             return
         stores = p["stores"]
-        # build full carts per store: pick cheapest matching product per wish
         totals: Dict[str, float] = {}
         picks: Dict[str, List[dict]] = {}
         missing: Dict[str, List[str]] = {}
         auth_failed: List[str] = []
+        alternatives_by_key: Dict[str, List[dict]] = {}
         for sid in stores:
             prov = self.providers.get(sid)
             if not prov:
@@ -1332,7 +1366,11 @@ class GroceryBot:
             total = 0.0
             miss = []
             pool = int(p.get("search_pool_size") or 50)
-            for w in wishes:
+            for idx_w, w in enumerate(wishes, 1):
+                self._update_progress(
+                    chat_id, progress_mid,
+                    f"Сборка корзины: поиск в {prov.name} ({idx_w}/{len(wishes)}) — {w.name}"
+                )
                 try:
                     res = self._search_pool(prov, w.name, pool)
                 except Exception as e:
@@ -1344,34 +1382,17 @@ class GroceryBot:
                 if not res:
                     miss.append(w.name)
                     continue
-                # rank: manifest boost -> rating score -> price
-                def _manboost(c):
-                    nm = (c.get("name") or "").lower()
-                    for mm in p.get("manifest") or []:
-                        it = (mm.get("item") or "").lower()
-                        if it and it in nm:
-                            if mm.get("level") == "boosted":
-                                return -1
-                            if mm.get("level") == "forbidden":
-                                return 2
-                    return 0
-                def key(c):
-                    r = c.get("rating") or {}
-                    sc = rating_score(r.get("average"), r.get("count")) or 0
-                    return (_manboost(c), -sc, c.get("price") or 1e9)
-                res = [c for c in res if _manboost(c) != 2]
-                if not res:
+                ordered, best_tier = rank_candidates(w, res, p.get("manifest") or [])
+                if not ordered:
                     miss.append(w.name)
                     continue
-                ordered = sorted(res, key=key)
-                # if top-2 are close (score diff < 0.05 and price diff small) ask LLM
                 best = ordered[0]
                 if self.llm and len(ordered) > 1 and w.brand is None and len(ordered[0].get("name") or "") and (w.fat is None):
                     r0 = ordered[0].get("rating") or {}
                     r1 = ordered[1].get("rating") or {}
                     s0 = rating_score(r0.get("average"), r0.get("count")) or 0
                     s1 = rating_score(r1.get("average"), r1.get("count")) or 0
-                    if s0 > 0 and s1 > 0 and abs(s0 - s1) < 0.05 and self.llm_calls < 5:
+                    if best_tier == 0 and s0 > 0 and s1 > 0 and abs(s0 - s1) < 0.05 and self.llm_calls < 5:
                         try:
                             self.llm_calls += 1
                             idx = self.llm.choose_candidate(w.name, ordered[:5])
@@ -1380,16 +1401,24 @@ class GroceryBot:
                         except Exception:
                             traceback.print_exc()
                 price = best.get("price") or 0
-                qty = w.qty or 1
-                q = qty if w.weight is None else max(1, round(qty))
-                items.append({"id": best["id"], "q": q, "name": best.get("name"), "price": price,
-                              "url": best.get("url"), "key": self._wish_key(w)})
+                q = compute_order_qty(w, best)
+                wkey = self._wish_key(w)
+                items.append({
+                    "id": best["id"], "q": q, "name": best.get("name"), "price": price,
+                    "url": best.get("url"), "key": wkey, "tier": best_tier, "store": sid,
+                })
+                if len(ordered) > 1 and wkey not in alternatives_by_key:
+                    alternatives_by_key[wkey] = [
+                        {"id": c["id"], "name": c.get("name"), "price": c.get("price") or 0, "url": c.get("url"), "store": sid}
+                        for c in ordered[1:6]
+                    ]
                 total += price * q
             if items:
                 totals[sid] = total
                 picks[sid] = items
             missing[sid] = miss
 
+        self._update_progress(chat_id, progress_mid, "Сборка корзины: расчёт корзин...")
         need_cart_check = (
             used_llm_parse
             or any(bool(v) for v in missing.values())
@@ -1436,7 +1465,6 @@ class GroceryBot:
             mode = "A"
             plan_stores = [chosen] if chosen in totals else list(totals)[:1]
         else:
-            # mode B: balance only if diff > threshold
             vals = sorted(totals.values())
             diff = vals[-1] - vals[0] if len(vals) > 1 else 0
             if diff <= p.get("balance_diff_threshold", 300):
@@ -1445,8 +1473,10 @@ class GroceryBot:
             else:
                 mode = "B"
                 plan_stores = list(totals.keys())
+        self._update_progress(chat_id, progress_mid, "Сборка корзины: формирование ссылок...")
         # clarification questions by level (max 2 per product, may be 0)
         q_warnings = self.build_questions(chat_id, wishes, picks)
+        q_items = self.build_question_items(chat_id, wishes, picks, alternatives_by_key)
         warnings = list(llm_warnings) + q_warnings
         # create wallets/carts via providers
         links = []
@@ -1461,7 +1491,6 @@ class GroceryBot:
             except Exception as e:
                 warnings.append(f"{self.providers[sid].name}: ошибка корзины ({e})")
         else:
-            # simplest: if both stores, split by cheapest item (unless diff<=threshold or impossible)
             if len(plan_stores) == 1:
                 sid = plan_stores[0]
                 cart = self.providers[sid].create_cart(picks[sid])
@@ -1495,18 +1524,128 @@ class GroceryBot:
                                 links.append((sid, cart["url"], sums.get(sid, 0)))
                         except Exception as e:
                             warnings.append(f"{self.providers[sid].name}: ошибка корзины ({e})")
+        self._send_question_cards(chat_id, q_items)
         self.send_run(chat_id, links, warnings, mode, S, trigger)
         self.update_manifest(chat_id, wishes)
         self.last_cart[chat_id] = {"items": [{"name": it.get("name"), "key": it.get("key"), "id": it.get("id"),
                                                "q": it.get("q"), "price": it.get("price")} for sid in picks for it in picks[sid]],
                                     "wishes": [w.to_dict() if hasattr(w, "to_dict") else dict(w.__dict__) for w in wishes]}
 
+    def build_question_items(self, chat_id: int, wishes, picks, alternatives_by_key: Optional[Dict[str, List[dict]]] = None) -> List[dict]:
+        """Build structured clarification cards for inline Да / Нет / Замена buttons."""
+        p = self.profile(chat_id)
+        level = p.get("question_level", "all")
+        alts_map = alternatives_by_key or {}
+        items_out: List[dict] = []
+        for w in wishes:
+            wkey = self._wish_key(w)
+            candidates = []
+            for sid, items in picks.items():
+                for it in items:
+                    if it.get("key") == wkey:
+                        candidates.append(it)
+            if not candidates:
+                continue
+            it = candidates[0]
+            tier = it.get("tier", 0)
+            q_level = None
+            reason = None
+            if tier >= 3:
+                q_level = "important"
+                reason = "не нашли точного совпадения"
+            elif w.fat is None and "жирн" in (it.get("name") or "").lower():
+                q_level = "all"
+                reason = "в магазине есть варианты жирности"
+            if not q_level or not self._question_allowed(level, q_level):
+                continue
+            price = it.get("price") or 0
+            q_text = (
+                f"Вы просили: «{w.text or w.name}»\n"
+                f"Выбрали: {it.get('name')} ({price:.0f} ₽)\n"
+                f"Причина вопроса: {reason}. Подходит?"
+            )
+            items_out.append({
+                "key": wkey,
+                "wish_name": w.name,
+                "chosen_name": it.get("name"),
+                "chosen_id": it.get("id"),
+                "store": it.get("store"),
+                "text": q_text,
+                "alternatives": alts_map.get(wkey, []),
+            })
+        return items_out
+
+    def _send_question_cards(self, chat_id: int, q_items: List[dict]):
+        """Send one message per clarification question with Да / Нет / Замена buttons."""
+        if not q_items:
+            return
+        store = self.pending_questions.setdefault(chat_id, {})
+        for idx, q in enumerate(q_items):
+            qid = f"{int(time.time()) % 100000}_{idx}"
+            store[qid] = dict(q)
+            kb = {"inline_keyboard": [[
+                {"text": "Да", "callback_data": f"q:{qid}:yes"},
+                {"text": "Нет", "callback_data": f"q:{qid}:no"},
+                {"text": "Замена", "callback_data": f"q:{qid}:alt"},
+            ]]}
+            self.send(chat_id, q["text"], reply_markup=kb)
+
+    def _handle_question_action(self, chat_id: int, message_id: int, qid: str, action: str):
+        store = self.pending_questions.get(chat_id) or {}
+        q = store.get(qid)
+        if not q:
+            self._delete_message(chat_id, message_id)
+            return
+        if action == "yes":
+            self.set_manifest_item(chat_id, q["chosen_name"], "normal")
+            self.api.call_json("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": f"Подтверждено: «{q['wish_name']}» → {q['chosen_name']}",
+            })
+            store.pop(qid, None)
+        elif action == "no":
+            self.set_manifest_item(chat_id, q["chosen_name"], "forbidden")
+            self.api.call_json("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": f"Отклонено и добавлено в стоп-лист: {q['chosen_name']}",
+            })
+            store.pop(qid, None)
+        elif action == "alt":
+            alts = q.get("alternatives") or []
+            if not alts:
+                self.api.call_json("editMessageText", {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": f"Других вариантов для «{q['wish_name']}» не нашлось.",
+                })
+                store.pop(qid, None)
+                return
+            nxt = alts.pop(0)
+            q["chosen_name"] = nxt["name"]
+            q["chosen_id"] = nxt["id"]
+            q["text"] = (
+                f"Вы просили: «{q['wish_name']}»\n"
+                f"Замена: {nxt['name']} ({nxt.get('price', 0):.0f} ₽). Подходит?"
+            )
+            kb = {"inline_keyboard": [[
+                {"text": "Да", "callback_data": f"q:{qid}:yes"},
+                {"text": "Нет", "callback_data": f"q:{qid}:no"},
+                {"text": "Замена", "callback_data": f"q:{qid}:alt"},
+            ]]}
+            self.api.call_json("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": q["text"],
+                "reply_markup": kb,
+            })
+
     def build_questions(self, chat_id: int, wishes, picks) -> List[str]:
         """Return short clarification lines according to profile question_level.
 
-        Rules: level 'all' -> max 2 questions per product (may be 0 if nothing ambiguous);
-        'important' -> only important; 'critical' -> only critical.
-        Uses LLM classification when available; otherwise deterministic heuristics.
+        Only warns about low-relevance substitutions (tier >= 3) or missing fat
+        preference — does NOT treat having candidates in 2 stores as a substitution.
         """
         p = self.profile(chat_id)
         level = p.get("question_level", "all")
@@ -1521,21 +1660,18 @@ class GroceryBot:
                 continue
             it = candidates[0]
             q = []
-            # heuristic signals
-            if w.weight is None and (it.get("name") or "").lower().find("кг") == -1 and it.get("price", 0) > 0:
-                pass
+            tier = it.get("tier", 0)
             if w.fat is None and "жирн" in (it.get("name") or "").lower():
-                q.append(("all", f"{w.name}: в магазине есть варианты жирности — брать тот, что выбрали?"))
-            if len(candidates) > 1:
-                q.append(("important", f"{w.name}: подобрали аналог/другой товар — подходит?"))
+                q.append(("all", f"«{w.name}» → {it.get('name')}: есть варианты жирности."))
+            if tier >= 3:
+                q.append(("important", f"«{w.name}» → {it.get('name')}: не нашли точного совпадения."))
             if not q:
                 continue
             for lvl, text in q[:2]:
                 if self._question_allowed(level, lvl):
                     out.append(text)
             if level == "all":
-                out.append("Количество вопросов можно уменьшить в меню: Вопросы.")
-        # dedupe the hint line
+                out.append("Количество вопросов можно уменьшить в Настройках.")
         seen, res = set(), []
         for line in out:
             if line in seen and line.startswith("Количество вопросов"):
