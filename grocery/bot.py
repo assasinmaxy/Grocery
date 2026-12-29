@@ -1733,8 +1733,12 @@ class GroceryBot:
             if not q_level or not self._question_allowed(level, q_level):
                 continue
             price = it.get("price") or 0
+            sid = it.get("store")
+            sname = self.providers[sid].name if sid in self.providers else (sid or "")
+            store_line = f"Магазин: {sname}\n" if sname else ""
             q_text = (
                 f"Вы просили: «{w.text or w.name}»\n"
+                f"{store_line}"
                 f"Выбрали: {it.get('name')} ({price:.0f} ₽)\n"
                 f"Причина вопроса: {reason}. Подходит?"
             )
@@ -1795,15 +1799,22 @@ class GroceryBot:
             store.pop(qid, None)
             self._maybe_finalize_after_question(chat_id, qid)
         elif action == "no":
-            # Remove this item from ALL store carts — do NOT add it to the stop-list!
+            # Remove this item only from the store this card refers to (keep valid match in other stores!)
             wkey = q.get("key")
+            target_store = q.get("store")
             if ctx and isinstance(ctx.get("picks"), dict):
-                for sid in list(ctx["picks"].keys()):
-                    ctx["picks"][sid] = [it for it in ctx["picks"][sid] if it.get("key") != wkey]
+                if target_store and target_store in ctx["picks"]:
+                    ctx["picks"][target_store] = [it for it in ctx["picks"][target_store] if it.get("key") != wkey]
+                else:
+                    for sid in list(ctx["picks"].keys()):
+                        ctx["picks"][sid] = [it for it in ctx["picks"][sid] if it.get("key") != wkey]
             lc = self.last_cart.get(chat_id)
             if lc and isinstance(lc.get("items"), list):
-                lc["items"] = [it for it in lc["items"] if it.get("key") != wkey]
-            self.audit.log("question_remove", {"wish": q.get("wish_name"), "removed": q.get("chosen_name"), "key": wkey}, chat_id=chat_id)
+                lc["items"] = [
+                    it for it in lc["items"]
+                    if not (it.get("key") == wkey and (not target_store or it.get("store") == target_store))
+                ]
+            self.audit.log("question_remove", {"wish": q.get("wish_name"), "removed": q.get("chosen_name"), "key": wkey, "store": target_store}, chat_id=chat_id)
             self.api.call_json("editMessageText", {
                 "chat_id": chat_id,
                 "message_id": message_id,
@@ -1863,10 +1874,12 @@ class GroceryBot:
 
         Only warns about low-relevance substitutions (tier >= 3) or missing fat
         preference — does NOT treat having candidates in 2 stores as a substitution.
+        The hint line is always appended LAST in italics by send_run().
         """
         p = self.profile(chat_id)
         level = p.get("question_level", "all")
         out: List[str] = []
+        hint = False
         for w in wishes:
             candidates = []
             for sid, items in picks.items():
@@ -1888,14 +1901,10 @@ class GroceryBot:
                 if self._question_allowed(level, lvl):
                     out.append(text)
             if level == "all":
-                out.append("Количество вопросов можно уменьшить в Настройках.")
-        seen, res = set(), []
-        for line in out:
-            if line in seen and line.startswith("Количество вопросов"):
-                continue
-            seen.add(line)
-            res.append(line)
-        return res
+                hint = True
+        if hint:
+            out.append("Количество вопросов можно уменьшить в Настройках.")
+        return out
 
     @staticmethod
     def _question_allowed(level: str, qlevel: str) -> bool:
@@ -1917,20 +1926,31 @@ class GroceryBot:
         self.profiles[chat_id] = p
 
     def send_run(self, chat_id, links, warnings, mode, total, trigger):
-        # llm call count is logged via run warnings/state
-        if self.llm_calls:
-            warnings = list(warnings) if isinstance(warnings, list) else warnings
+        import html as _html
+        # Always keep the settings hint as the very last line in italics.
+        hint_text = "Количество вопросов можно уменьшить в Настройках."
+        w_list = [w for w in (warnings or []) if str(w).strip() != hint_text]
+        has_hint = any(str(w).strip() == hint_text for w in (warnings or []))
         lines = []
         if links:
             for sid, url, t in links:
-                lines.append(f"{self.providers[sid].name}: {t:.0f} ₽ — {url}")
-        if warnings:
-            lines += ["", *warnings]
+                lines.append(_html.escape(f"{self.providers[sid].name}: {t:.0f} ₽ — {url}"))
+        if w_list:
+            if lines:
+                lines.append("")
+            lines.extend(_html.escape(str(w)) for w in w_list)
         if not lines:
             lines = ["Корзина не создана."]
+        if has_hint:
+            lines.append("")
+            lines.append(f"<i>{hint_text}</i>")
         text = "\n".join(lines)
-        self.send(chat_id, text)
-        self.state.add_run(chat_id, trigger, "done", mode, total, [l[1] for l in links], warnings)
+        try:
+            self.send(chat_id, text, parse_mode="HTML")
+        except TypeError:
+            self.send(chat_id, text)
+        saved_warnings = list(w_list) + ([hint_text] if has_hint else [])
+        self.state.add_run(chat_id, trigger, "done", mode, total, [l[1] for l in links], saved_warnings)
 
     # ---------- main loop ----------
     def _now_for_chat(self, p: dict, now: Optional[datetime] = None) -> datetime:

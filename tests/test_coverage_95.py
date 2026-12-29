@@ -954,6 +954,68 @@ def test_lenta_resolve_hubs_fallback_to_resolve_store(monkeypatch):
     assert hubs[0]["store_id"] == 10 and hubs[1]["store_id"] == 20
 
 
+def test_send_run_puts_hint_last_in_italics():
+    api = _FakeAPI()
+
+    class _P:
+        name = "Лента"
+
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _P()}, api=api)
+    bot.send_run(
+        1,
+        [("lenta", "https://lenta/1?a=1&b=2", 500.0)],
+        ["Количество вопросов можно уменьшить в Настройках.", "Другое предупреждение"],
+        "A",
+        500.0,
+        "command",
+    )
+    sent_text = api.sent[-1][1]
+    assert sent_text.endswith("<i>Количество вопросов можно уменьшить в Настройках.</i>")
+    assert "a=1&amp;b=2" in sent_text
+    assert sent_text.index("Другое предупреждение") < sent_text.index("Количество вопросов")
+
+
+def test_question_remove_only_removes_from_card_store():
+    api = _FakeAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    bot.pending_finalize[1] = {
+        "picks": {
+            "lenta": [{"id": "l1", "key": "лук", "name": "Лук репчатый, весовой", "price": 30, "q": 1}],
+            "vkusvill": [{"id": "v1", "key": "лук", "name": "Лук репчатый быстрозамороженный", "price": 95, "q": 1}],
+        },
+        "wishes": [],
+        "warnings": [],
+        "trigger": "command",
+        "pending_qids": {"q1"},
+    }
+    bot.pending_questions[1] = {
+        "q1": {
+            "key": "лук",
+            "store": "lenta",
+            "wish_name": "Лук замороженный",
+            "chosen_name": "Лук репчатый, весовой",
+            "chosen_id": "l1",
+        }
+    }
+    created = {}
+
+    class _Store:
+        def __init__(self, sid, name):
+            self.id = sid
+            self.name = name
+
+        def create_cart(self, items):
+            created[self.id] = items
+            return {"url": f"https://{self.id}.example/cart"}
+
+    bot.providers = {"lenta": _Store("lenta", "Лента"), "vkusvill": _Store("vkusvill", "ВкусВилл")}
+    bot._handle_question_action(1, 77, "q1", "no")
+    # Removed from Lenta, kept in VkusVill!
+    assert "vkusvill" in created
+    assert created["vkusvill"][0]["name"] == "Лук репчатый быстрозамороженный"
+    assert "lenta" not in created
+
+
 def test_llm_helper_methods_and_headers(monkeypatch):
     client = LLMClient(api_key="k")
     monkeypatch.setattr(client, "chat", lambda *a, **k: '[{"name":"сыр","qty":1,"unit":"шт","source_message_id":1}]')
