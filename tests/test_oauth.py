@@ -15,7 +15,7 @@ class _Store:
 
 def _mgr(tmp_path):
     cfg = OAuthConfig(client_id="cid", client_secret="sec",
-                      redirect_uri="http://157.228.141.19:8080/callback")
+                      redirect_uri="https://157-228-141-19.nip.io/callback")
     return OAuthManager(cfg, get_state=_store.get_state, set_state=_store.set_state)
 
 
@@ -42,7 +42,7 @@ def test_start_auth_builds_url(tmp_path):
     assert q["client_id"] == ["cid"]
     assert q["response_type"] == ["code"]
     assert q["code_challenge_method"] == ["S256"]
-    assert q["redirect_uri"] == ["http://157.228.141.19:8080/callback"]
+    assert q["redirect_uri"] == ["https://157-228-141-19.nip.io/callback"]
     assert q["state"] == [st["state"]]
     assert st["state"] in m.pending
 
@@ -135,7 +135,7 @@ def test_bot_connect_vkusvill_sends_oauth_link(monkeypatch, tmp_path):
                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
                                 "lenta": SeqProvider("lenta", "Лента", {})})
     bot.oauth = OAuthManager(OAuthConfig(client_id="cid", client_secret="sec",
-                                         redirect_uri="http://157.228.141.19:8080/callback"))
+                                         redirect_uri="https://157-228-141-19.nip.io/callback"))
     bot.oauth.get_state = lambda cid: (bot.profile(cid).get("oauth") or {})
     bot.oauth.set_state = lambda cid, st: bot.profile(cid).__setitem__("oauth", st)
     bot.cmd(1, {}, "/accounts connect vkusvill")
@@ -151,7 +151,7 @@ def test_bot_oauth_code_command(monkeypatch, tmp_path):
                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
                                 "lenta": SeqProvider("lenta", "Лента", {})})
     bot.oauth = OAuthManager(OAuthConfig(client_id="cid", client_secret="sec",
-                                         redirect_uri="http://157.228.141.19:8080/callback"))
+                                         redirect_uri="https://157-228-141-19.nip.io/callback"))
     bot.oauth.get_state = lambda cid: (bot.profile(cid).get("oauth") or {})
     bot.oauth.set_state = lambda cid, st: bot.profile(cid).__setitem__("oauth", st)
     st = bot.oauth.start_auth(1)
@@ -160,7 +160,7 @@ def test_bot_oauth_code_command(monkeypatch, tmp_path):
         def __enter__(self): return self
         def __exit__(self, *a): return False
     monkeypatch.setattr("grocery.oauth.urllib.request.urlopen", lambda req, timeout=30: R())
-    bot.cmd(1, {}, f"/accounts code http://157.228.141.19:8080/callback?code=abc&state={st['state']}")
+    bot.cmd(1, {}, f"/accounts code https://157-228-141-19.nip.io/callback?code=abc&state={st['state']}")
     assert "подключён" in api.sent[-1][1]
     assert bot.oauth.is_authorized(1)
     bot.cmd(1, {}, "/accounts")
@@ -232,7 +232,7 @@ def test_bot_accounts_set_stores_secrets_in_chat_profile(tmp_path):
     saved = []
     bot.api.send_document = lambda chat_id, fn, content, caption=None: (
         saved.append(content.decode()), {"ok": True, "result": {"message_id": 9, "document": {"file_id": "f"}}})[1]
-    bot.cmd(1, {}, "/accounts set vkusvill CID CSECRET http://157.228.141.19:8080/callback")
+    bot.cmd(1, {}, "/accounts set vkusvill CID CSECRET https://157-228-141-19.nip.io/callback")
     p = bot.profile(1)
     assert p["oauth"]["client_id"] == "CID"
     assert p["oauth"]["client_secret"] == "CSECRET"

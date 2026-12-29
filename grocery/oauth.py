@@ -14,7 +14,7 @@ from typing import Dict, Optional
 AUTH_URL = "https://oauth.vkusvill.ru/oauth2/auth"
 TOKEN_URL = "https://oauth.vkusvill.ru/oauth2/token"
 DEFAULT_SCOPE = "catalog.search purchase_history.read discounts.view recommendations.personalized offline_access"
-DEFAULT_REDIRECT_URI = "http://157.228.141.19:8080/callback"
+DEFAULT_REDIRECT_URI = "https://157-228-141-19.nip.io/callback"
 DEFAULT_CALLBACK_PORT = 8080
 
 
@@ -42,7 +42,7 @@ class OAuthConfig:
         state = state or {}
         return cls(client_id=(state.get("client_id") or "").strip(),
                    client_secret=(state.get("client_secret") or "").strip(),
-                   redirect_uri=(state.get("redirect_uri") or default_redirect or "").strip(),
+                   redirect_uri=((state.get("redirect_uri") or default_redirect or "").strip().replace("http://157.228.141.19:8080/callback", DEFAULT_REDIRECT_URI)),
                    scope=(state.get("scope") or DEFAULT_SCOPE))
 
     @property

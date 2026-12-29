@@ -726,7 +726,7 @@ class GroceryBot:
                 toks = val.split()
                 if len(toks) >= 2:
                     cid, csec = toks[0], toks[1]
-                    redir = toks[2] if len(toks) > 2 else "http://157.228.141.19:8080/callback"
+                    redir = toks[2] if len(toks) > 2 else "https://157-228-141-19.nip.io/callback"
                     scope = " ".join(toks[3:]) if len(toks) > 3 else ""
                     self.oauth.set_client(chat_id, cid, csec, redir, scope)
             self.show_accounts(chat_id)
@@ -806,7 +806,7 @@ class GroceryBot:
             chat_id,
             "Шаг 1 из 2. Пришлите client_id отдельным сообщением.\n\n"
             "Где взять: зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/ "
-            "(Redirect URI: http://157.228.141.19:8080/callback). "
+            "(Redirect URI: https://157-228-141-19.nip.io/callback). "
             "client_id и client_secret придут на почту, которую вы указывали при регистрации.",
             kb,
         )
@@ -932,7 +932,7 @@ class GroceryBot:
         return (
             "Как подключить ВкусВилл (3 шага):\n"
             "1. Зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/ — "
-            "в поле Redirect URI впишите http://157.228.141.19:8080/callback.\n"
+            "в поле Redirect URI впишите https://157-228-141-19.nip.io/callback.\n"
             "   client_id и client_secret придут на почту, указанную при регистрации.\n"
             "2. Нажмите «Ввести ключи ВкусВилл» и пришлите отдельными сообщениями client_id, затем client_secret.\n"
             "3. Нажмите «Войти в ВкусВилл» и подтвердите вход.\n\n"
