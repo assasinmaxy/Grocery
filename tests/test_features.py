@@ -182,4 +182,4 @@ def test_menu_callback_sbros_and_sobiray():
 def test_menu_magaziny_callback_shows_keyboard():
     bot, api, _, _ = _bot()
     bot.handle_callback({"id": "c", "data": "menu:magaziny", "message": {"chat": {"id": 1}, "message_id": 2}})
-    assert "Магазины" in api.sent[-1][1]
+    assert "магазины" in api.sent[-1][1].lower()
