@@ -1,9 +1,25 @@
 """Minimal Telegram Bot API client (long polling, send/edit, chat profile file)."""
 from __future__ import annotations
-import json, os, time, urllib.request, urllib.parse, urllib.error
+import json, os, socket, time, urllib.request, urllib.parse, urllib.error
 from typing import Optional, List, Dict
 
 BASE = "https://api.telegram.org"
+
+# Some hosts resolve api.telegram.org to an unreachable IPv6 address and hang.
+# Prefer IPv4 for Telegram endpoints (and allow an explicit pinned IP).
+_ORIG_GETADDRINFO = socket.getaddrinfo
+
+def _ipv4_first_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    if host and "telegram.org" in str(host):
+        pinned = os.environ.get("TELEGRAM_API_IP")
+        if pinned:
+            return [_ORIG_GETADDRINFO(pinned, port, socket.AF_INET, type, proto, flags)[0]]
+        res = _ORIG_GETADDRINFO(host, port, socket.AF_INET, type, proto, flags)
+        if res:
+            return res
+    return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+
+socket.getaddrinfo = _ipv4_first_getaddrinfo
 
 class TelegramAPI:
     def __init__(self, token: str, base: str = BASE):
