@@ -7,7 +7,7 @@ from typing import List, Dict, Optional
 class State:
     def __init__(self, db_path: str = "grocery.sqlite"):
         self.db_path = db_path
-        self.conn = sqlite3.connect(db_path)
+        self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._init()
 
@@ -42,6 +42,14 @@ class State:
 
     def clear_messages(self, chat_id: int):
         self.conn.execute("UPDATE messages SET deleted=1 WHERE chat_id=?", (chat_id,))
+        self.conn.commit()
+
+    def add_preflight(self, chat_id: int, product_id: str, name, result: str):
+        self.conn.execute("""CREATE TABLE IF NOT EXISTS preflights(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, ts REAL,
+            product_id TEXT, name TEXT, result TEXT)""")
+        self.conn.execute("INSERT INTO preflights(chat_id,ts,product_id,name,result) VALUES(?,?,?,?,?)",
+                          (chat_id, time.time(), product_id, name, result))
         self.conn.commit()
 
     def chat_ids(self):

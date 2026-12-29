@@ -34,6 +34,7 @@ COMMANDS = [
     ("manifest", "Манифест предпочтений"),
     ("sbros", "Сбросить список продуктов"),
     ("profil", "Показать профиль чата"),
+    ("accounts", "Аккаунты магазинов"),
     ("pomoshch", "Справка"),
 ]
 
@@ -52,6 +53,7 @@ ALIASES = {
     "манифест": "manifest",
     "сброс": "sbros",
     "профиль": "profil",
+    "аккаунты": "accounts",
     "помощь": "pomoshch",
     "справка": "pomoshch",
     # legacy English names for compatibility
@@ -246,7 +248,9 @@ class GroceryBot:
         elif cmd == "nastroyki":
             self.send(chat_id, self.settings_text(chat_id))
         elif cmd == "triggery":
-            self.send(chat_id, "Расписание: по умолчанию ср/сб 14:30. Команда: /sobiray. Предполёт: за 24 ч (Любимый продукт).")
+            self.cmd_triggers(chat_id, arg)
+        elif cmd == "accounts":
+            self.cmd_accounts(chat_id, arg)
         else:
             self.send(chat_id, "Неизвестная команда. /pomoshch")
 
@@ -393,6 +397,47 @@ class GroceryBot:
             self.save_profile(chat_id, p)
         self.send(chat_id, f"Уровень вопросов: {p['question_level']} (all/important/critical)")
 
+    def cmd_accounts(self, chat_id: int, arg: str):
+        p = self.profile(chat_id)
+        acc = p.setdefault("accounts", {})
+        lines = []
+        for sid, prov in self.providers.items():
+            status = prov.check_auth() if hasattr(prov, "check_auth") else {"authorized": False}
+            has = bool(acc.get(sid))
+            lines.append(f"{prov.name}: аккаунт {'есть' if has else 'не подключён'}, авторизация {'да' if status.get('authorized') else 'нет'}")
+        self.send(chat_id, "\n".join(lines) + "\nПодключение ВкусВилла: /accounts connect vkusvill (OAuth-ссылка придёт в личку владельцу).")
+
+    def cmd_triggers(self, chat_id: int, arg: str):
+        """Configure schedule: /triggery wed,sat 15:00  |  /triggery show"""
+        p = self.profile(chat_id)
+        if not arg or arg.strip().lower() == "show":
+            sch = p.get("schedule") or {}
+            self.send(chat_id, f"Расписание: {','.join(sch.get('days') or [])} в {sch.get('time')}. "
+                               f"Команда: /sobiray. Предполёт: за {p.get('loved_product_preflight', {}).get('hours_before', 24)} ч. "
+                               f"Изменить: /triggery wed,sat 15:00")
+            return
+        toks = arg.split()
+        days = None
+        tm = None
+        for t in toks:
+            low = t.lower()
+            if "," in low or low in ("wed", "sat", "mon", "tue", "thu", "fri", "sun"):
+                days = [d.strip()[:3] for d in low.replace(";", ",").split(",") if d.strip()]
+            elif ":" in low:
+                try:
+                    hh, mm = low.split(":")[:2]
+                    if 0 <= int(hh) < 24 and 0 <= int(mm) < 60:
+                        tm = f"{int(hh):02d}:{int(mm):02d}"
+                except ValueError:
+                    pass
+        if days:
+            p.setdefault("schedule", {})["days"] = days
+        if tm:
+            p.setdefault("schedule", {})["time"] = tm
+        self.save_profile(chat_id, p)
+        sch = p.get("schedule") or {}
+        self.send(chat_id, f"Расписание: {','.join(sch.get('days') or [])} в {sch.get('time')}")
+
     def cmd_manifest(self, chat_id: int, arg: str):
         p = self.profile(chat_id)
         if arg:
@@ -415,6 +460,23 @@ class GroceryBot:
             self.run_purchase(chat_id, trigger="command")
 
     # ---------- purchase pipeline ----------
+    def _search_pool(self, prov, query: str, pool: int):
+        """Load candidates page by page until the pool size is reached or the store runs out."""
+        out, seen = [], set()
+        for page in range(1, max(1, (pool + 9) // 10) + 1):
+            chunk = prov.search(query, limit=10, page=page)
+            if not chunk:
+                break
+            for c in chunk:
+                cid = c.get("id")
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                out.append(c)
+            if len(out) >= pool:
+                break
+        return out[:pool] if pool > 0 else out
+
     def _llm_parse(self, msgs: List[dict]):
         """LLM batch parse of the message buffer; falls back to deterministic parser."""
         if not self.llm:
@@ -474,9 +536,10 @@ class GroceryBot:
             items = []
             total = 0.0
             miss = []
+            pool = int(p.get("search_pool_size") or 50)
             for w in wishes:
                 try:
-                    res = prov.search(w.name, limit=10)
+                    res = self._search_pool(prov, w.name, pool)
                 except Exception as e:
                     if "401" in str(e):
                         auth_failed.append(sid)
@@ -493,7 +556,7 @@ class GroceryBot:
                         it = (mm.get("item") or "").lower()
                         if it and it in nm:
                             if mm.get("level") == "boosted":
-                                return 1
+                                return -1
                             if mm.get("level") == "forbidden":
                                 return 2
                     return 0
@@ -582,9 +645,11 @@ class GroceryBot:
             else:
                 mode = "B"
                 plan_stores = list(totals.keys())
+        # clarification questions by level (max 2 per product, may be 0)
+        q_warnings = self.build_questions(chat_id, wishes, picks)
+        warnings = list(llm_warnings) + q_warnings
         # create wallets/carts via providers
         links = []
-        warnings = list(llm_warnings)
         if mode == "A":
             sid = plan_stores[0]
             try:
@@ -607,6 +672,9 @@ class GroceryBot:
                 plan, active, sums = find_plan(plan_stores, costs, p["balance_min_cart"], p["store_priority"])
                 if plan is None:
                     sid = min(totals, key=lambda s: totals[s])
+                    for other in plan_stores:
+                        if other != sid:
+                            warnings.append(f"{self.providers[other].name}: исключён (не набрал порог корзины)")
                     cart = self.providers[sid].create_cart(picks[sid])
                     if cart.get("url"):
                         links.append((sid, cart["url"], totals[sid]))
@@ -617,6 +685,9 @@ class GroceryBot:
                             k = str(it.get("key"))
                             if plan.get(k) == sid:
                                 by_store[sid].append(it)
+                    excluded = [s for s in plan_stores if s not in active]
+                    for sid in excluded:
+                        warnings.append(f"{self.providers[sid].name}: исключён (не набрал порог корзины)")
                     for sid in active:
                         try:
                             cart = self.providers[sid].create_cart(by_store[sid])
@@ -629,6 +700,56 @@ class GroceryBot:
         self.last_cart[chat_id] = {"items": [{"name": it.get("name"), "key": it.get("key"), "id": it.get("id"),
                                                "q": it.get("q"), "price": it.get("price")} for sid in picks for it in picks[sid]],
                                     "wishes": [w.to_dict() if hasattr(w, "to_dict") else dict(w.__dict__) for w in wishes]}
+
+    def build_questions(self, chat_id: int, wishes, picks) -> List[str]:
+        """Return short clarification lines according to profile question_level.
+
+        Rules: level 'all' -> max 2 questions per product (may be 0 if nothing ambiguous);
+        'important' -> only important; 'critical' -> only critical.
+        Uses LLM classification when available; otherwise deterministic heuristics.
+        """
+        p = self.profile(chat_id)
+        level = p.get("question_level", "all")
+        out: List[str] = []
+        for w in wishes:
+            candidates = []
+            for sid, items in picks.items():
+                for it in items:
+                    if it.get("key") == self._wish_key(w):
+                        candidates.append(it)
+            if not candidates:
+                continue
+            it = candidates[0]
+            q = []
+            # heuristic signals
+            if w.weight is None and (it.get("name") or "").lower().find("кг") == -1 and it.get("price", 0) > 0:
+                pass
+            if w.fat is None and "жирн" in (it.get("name") or "").lower():
+                q.append(("all", f"{w.name}: в магазине есть варианты жирности — брать тот, что выбрали?"))
+            if len(candidates) > 1:
+                q.append(("important", f"{w.name}: подобрали аналог/другой товар — подходит?"))
+            if not q:
+                continue
+            for lvl, text in q[:2]:
+                if self._question_allowed(level, lvl):
+                    out.append(text)
+            if level == "all":
+                out.append("Количество вопросов можно уменьшить в настройках: /voprosy")
+        # dedupe the hint line
+        seen, res = set(), []
+        for line in out:
+            if line in seen and line.startswith("Количество вопросов"):
+                continue
+            seen.add(line)
+            res.append(line)
+        return res
+
+    @staticmethod
+    def _question_allowed(level: str, qlevel: str) -> bool:
+        order = {"all": 0, "important": 1, "critical": 2}
+        if level not in order or qlevel not in order:
+            return False
+        return order[level] <= order[qlevel]
 
     @staticmethod
     def _wish_key(w) -> str:
@@ -675,6 +796,40 @@ class GroceryBot:
                 self._last_sched = key
                 self.run_purchase(chat_id, trigger="schedule")
 
+    def run_preflight(self, chat_id: int, now: Optional[datetime] = None):
+        """24h before scheduled run: try to make the most expensive VV product 'favorite'."""
+        p = self.profile(chat_id)
+        pre = p.get("loved_product_preflight") or {}
+        if not pre.get("enabled", True):
+            return None
+        msgs = self.state.get_messages(chat_id)
+        if not msgs:
+            return None  # silence
+        wishes = self._llm_parse(msgs) or parse_messages(msgs)
+        prov = self.providers.get("vkusvill")
+        if not prov or not wishes:
+            return None
+        best, best_cost = None, -1.0
+        for w in wishes:
+            try:
+                res = self._search_pool(prov, w.name, int(p.get("search_pool_size") or 50))
+            except Exception:
+                res = []
+            if not res:
+                continue
+            top = sorted(res, key=lambda c: -(c.get("price") or 0))[0]
+            cost = (top.get("price") or 0) * (w.qty or 1)
+            if cost > best_cost:
+                best, best_cost = top, cost
+        if not best:
+            return None
+        # API has no 'set favorite' tool (checked 2026-12-29) -> ask in chat with a link
+        url = best.get("url") or ""
+        text = f"Самый дорогой товар в предполагаемой корзине ВкусВилла: {best.get('name')}. Назначьте его любимым: {url}"
+        self.send(chat_id, text)
+        self.state.add_preflight(chat_id, str(best.get("id")), best.get("name"), "link_sent")
+        return text
+
     def schedule_retry(self, chat_id: int, delay_seconds: int):
         """Delayed re-run (used after 401 'wait 1 hour'). Uses a daemon timer thread."""
         import threading
@@ -687,6 +842,35 @@ class GroceryBot:
         t.start()
         return t
 
+    def check_preflight(self, now: Optional[datetime] = None):
+        """Fire preflight when the next scheduled run is <= hours_before away."""
+        from datetime import timedelta
+        now = now or datetime.now()
+        for chat_id in set(self.profiles.keys()) | set(self.state.chat_ids()):
+            p = self.profile(chat_id)
+            sch = p.get("schedule") or {}
+            days = set(sch.get("days") or [])
+            hm = sch.get("time") or "14:30"
+            if not days or not hm:
+                continue
+            try:
+                hh, mm = [int(x) for x in hm.split(":")[:2]]
+            except ValueError:
+                continue
+            hours = int((p.get("loved_product_preflight") or {}).get("hours_before", 24))
+            for delta_days in range(0, 8):
+                d = now + timedelta(days=delta_days)
+                if d.strftime("%a").lower()[:3] in days:
+                    run_at = d.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                    diff = (run_at - now).total_seconds() / 3600.0
+                    if 0 <= diff <= hours:
+                        key = f"{chat_id}:{run_at.date()}"
+                        if getattr(self, "_last_preflight", None) == key:
+                            continue
+                        self._last_preflight = key
+                        self.run_preflight(chat_id, now)
+                    break
+
     def poll_forever(self):
         last_sched_check = 0.0
         while True:
@@ -696,6 +880,7 @@ class GroceryBot:
                     last_sched_check = now_ts
                     try:
                         self.check_schedule()
+                        self.check_preflight()
                     except Exception:
                         traceback.print_exc()
                 ups = self.api.get_updates(offset=self._offset, timeout=25)

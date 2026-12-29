@@ -43,7 +43,7 @@ def find_plan(
     """
     active = list(stores)
     while active:
-        positions = [p for p in costs[active[0]].keys()]
+        positions = list(costs.get(active[0], {}).keys()) if active else []
         best = None
         for combo in product(active, repeat=len(positions)):
             assign = dict(zip(positions, combo))

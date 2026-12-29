@@ -99,6 +99,9 @@ class SeqProvider(StoreProvider):
     def create_cart(self, items):
         self.carts.append(items)
         return {"url": f"https://{self.id}/cart/{len(self.carts)}"}
+    def create_cart(self, items):
+        self.carts.append(items)
+        return {"url": f"https://{self.id}/cart/{len(self.carts)}"}
 
 def _bot_with(vv_cat, lenta_cat):
     api = FakeAPI()
