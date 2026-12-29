@@ -599,6 +599,7 @@ class GroceryBot:
             "Команды:",
             "• /accounts help — пошаговая инструкция по авторизации",
             "• /accounts set vkusvill <client_id> <client_secret> — сохранить секреты в этот чат",
+            "• /accounts_vkusvill_set — пошагово ввести client_id и client_secret",
             "• /accounts connect vkusvill — как подключить ВкусВилл",
             "• /accounts connect lenta — нужна ли авторизация в Ленте",
         ]
@@ -699,7 +700,8 @@ class GroceryBot:
             "• Токен mct_... нужен только для чтения профиля (для закупок не требуется).\n\n"
             "Что отправить боту:\n"
             "• /accounts — проверить статус\n"
-            "• /accounts set vkusvill <client_id> <client_secret> — сохранить секреты\n"
+            "• /accounts set vkusvill <client_id> <client_secret> — сохранить секреты (можно)\n"
+            "• /accounts_vkusvill_set — пошагово: бот спросит client_id и client_secret, проверит и сохранит\n"
             "• /accounts connect vkusvill — получить ссылку для входа\n"
             "• /accounts connect lenta — проверить требования Ленты\n"
             "• /accounts code <URL> — если браузер не открыл страницу «Готово», пришлите полный URL после входа\n"
