@@ -35,7 +35,7 @@ def make_bot():
 
 def test_help():
     bot, api = make_bot()
-    bot.cmd(1, {}, "/help")
+    bot.cmd(1, {}, "/pomoshch")
     assert api.sent and "Команды" in api.sent[0][1]
 
 def test_sobiray_no_messages_silent():
@@ -58,5 +58,24 @@ def test_stores_toggle():
 def test_reset_clears():
     bot, api = make_bot()
     bot.state.save_message(1, 10, "u", "говядина")
-    bot.cmd(1, {}, "/reset")
+    bot.cmd(1, {}, "/sbros")
     assert bot.state.get_messages(1) == []
+
+
+def test_russian_aliases():
+    bot, api = make_bot()
+    bot.cmd(1, {}, "/настройки")
+    assert api.sent
+    bot.cmd(1, {}, "/профиль")
+    assert len(api.sent) >= 2
+
+def test_english_legacy_alias():
+    bot, api = make_bot()
+    bot.cmd(1, {}, "/settings")
+    assert "Настройки" in api.sent[-1][1] or "Чат" in api.sent[-1][1]
+
+def test_commands_latin():
+    import re
+    from grocery.bot import COMMANDS
+    for c, _ in COMMANDS:
+        assert re.fullmatch(r"[a-z0-9_]+", c), c

@@ -13,22 +13,56 @@ from .state import State
 from .stores.vkusvill import VkusVillProvider
 from .stores.lenta import LentaProvider
 
+# Telegram bot command names are limited to [a-z0-9_] (Latin). Use Russian
+# transliteration so the "/" menu looks Russian; Russian-typed aliases work too.
 COMMANDS = [
     ("sobiray", "Собрать корзины сейчас"),
-    ("settings", "Настройки чата"),
-    ("stores", "Магазины для закупки"),
-    ("address", "Адрес доставки"),
-    ("triggers", "Триггеры запуска"),
-    ("budget", "Бюджет"),
-    ("threshold", "Порог режима A/B"),
-    ("balance", "Порог балансировки по магазинам"),
-    ("priority", "Приоритет магазинов"),
-    ("questions", "Уровень уточняющих вопросов"),
+    ("nastroyki", "Настройки чата"),
+    ("magaziny", "Магазины для закупки"),
+    ("adres", "Адрес доставки"),
+    ("triggery", "Триггеры запуска"),
+    ("byudzhet", "Бюджет"),
+    ("porog", "Порог режима A/B"),
+    ("balans", "Порог балансировки по магазинам"),
+    ("prioritet", "Приоритет магазинов"),
+    ("voprosy", "Уровень уточняющих вопросов"),
     ("manifest", "Манифест предпочтений"),
-    ("reset", "Сбросить список продуктов"),
-    ("profile", "Показать профиль чата"),
-    ("help", "Справка"),
+    ("sbros", "Сбросить список продуктов"),
+    ("profil", "Показать профиль чата"),
+    ("pomoshch", "Справка"),
 ]
+
+# Russian-typed aliases and legacy English names -> canonical command
+ALIASES = {
+    "собирай": "sobiray",
+    "настройки": "nastroyki",
+    "магазины": "magaziny",
+    "адрес": "adres",
+    "триггеры": "triggery",
+    "бюджет": "byudzhet",
+    "порог": "porog",
+    "баланс": "balans",
+    "приоритет": "prioritet",
+    "вопросы": "voprosy",
+    "манифест": "manifest",
+    "сброс": "sbros",
+    "профиль": "profil",
+    "помощь": "pomoshch",
+    "справка": "pomoshch",
+    # legacy English names for compatibility
+    "settings": "nastroyki",
+    "stores": "magaziny",
+    "address": "adres",
+    "triggers": "triggery",
+    "budget": "byudzhet",
+    "threshold": "porog",
+    "balance": "balans",
+    "priority": "prioritet",
+    "questions": "voprosy",
+    "reset": "sbros",
+    "profile": "profil",
+    "help": "pomoshch",
+}
 
 class GroceryBot:
     def __init__(self, token: Optional[str] = None, db_path: str = "grocery.sqlite",
@@ -86,39 +120,40 @@ class GroceryBot:
 
     def cmd(self, chat_id: int, msg: dict, text: str):
         parts = text.strip().split()
-        cmd = parts[0].lstrip("/").split("@")[0].lower()
+        raw_cmd = parts[0].lstrip("/").split("@")[0].lower()
+        cmd = ALIASES.get(raw_cmd, raw_cmd)
         arg = " ".join(parts[1:]).strip()
-        if cmd in ("start", "help"):
+        if cmd in ("start", "pomoshch"):
             self.send(chat_id, self.help_text())
-        elif cmd == "profile":
+        elif cmd == "profil":
             self.send(chat_id, "```\n" + to_yaml(self.profile(chat_id))[:3500] + "\n```")
         elif cmd == "sobiray":
             self.run_purchase(chat_id, trigger="command")
-        elif cmd == "stores":
+        elif cmd == "magaziny":
             self.cmd_stores(chat_id, arg)
-        elif cmd == "address":
+        elif cmd == "adres":
             self.cmd_address(chat_id, arg)
-        elif cmd == "budget":
+        elif cmd == "byudzhet":
             self.cmd_set_number(chat_id, "budget", arg, "Бюджет, ₽")
-        elif cmd == "threshold":
+        elif cmd == "porog":
             self.cmd_set_number(chat_id, "switch_threshold", arg, "Порог режима A/B, ₽")
-        elif cmd == "balance":
+        elif cmd == "balans":
             self.cmd_balance(chat_id, arg)
-        elif cmd == "priority":
+        elif cmd == "prioritet":
             self.cmd_priority(chat_id, arg)
-        elif cmd == "questions":
+        elif cmd == "voprosy":
             self.cmd_questions(chat_id, arg)
         elif cmd == "manifest":
             self.cmd_manifest(chat_id, arg)
-        elif cmd == "reset":
+        elif cmd == "sbros":
             self.state.clear_messages(chat_id)
             self.send(chat_id, "Список продуктов сброшен. Со старой корзиной больше не работаем.")
-        elif cmd == "settings":
+        elif cmd == "nastroyki":
             self.send(chat_id, self.settings_text(chat_id))
-        elif cmd == "triggers":
+        elif cmd == "triggery":
             self.send(chat_id, "Расписание: по умолчанию ср/сб 14:30. Команда: /sobiray. Предполёт: за 24 ч (Любимый продукт).")
         else:
-            self.send(chat_id, "Неизвестная команда. /help")
+            self.send(chat_id, "Неизвестная команда. /pomoshch")
 
     # ---------- helpers ----------
     def send(self, chat_id: int, text: str, **kwargs):
@@ -128,6 +163,7 @@ class GroceryBot:
         lines = ["Я собираю продукты в ВкусВилле и Ленте по вашим сообщениям.",
                  "Пишите по одному продукту в сообщении, например: «говядина».",
                  "Запуск: среда/суббота 14:30 или команда /sobiray (слово «Собирай»).",
+                 "По-русски тоже можно: /собирай, /настройки, /магазины, /адрес …",
                  "", "Команды:"]
         lines += [f"/{c} — {d}" for c, d in COMMANDS]
         return "\n".join(lines)
