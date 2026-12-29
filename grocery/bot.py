@@ -37,6 +37,7 @@ COMMANDS = [
     ("reset", "Сбросить список продуктов"),
     ("profile", "Показать профиль чата"),
     ("accounts", "Аккаунты магазинов"),
+    ("accounts_vkusvill_set", "Подключить ВкусВилл (OAuth)"),
     ("help", "Справка"),
 ]
 
@@ -82,6 +83,7 @@ class GroceryBot:
         self._me = None
         self.pending: Dict[int, dict] = {}
         self.last_cart: Dict[int, dict] = {}
+        self.setup_state: Dict[int, dict] = {}
 
     # ---------- profile ----------
     def profile(self, chat_id: int) -> dict:
@@ -141,7 +143,8 @@ class GroceryBot:
         is_edit = "edited_message" in upd
         is_delete = False
         author = (msg.get("from") or {}).get("username") or str((msg.get("from") or {}).get("id"))
-        if chat.get("type") in ("group", "supergroup"):
+        in_setup = bool(self.setup_state.get(chat_id))
+        if chat.get("type") in ("group", "supergroup") and not in_setup:
             if not text.startswith("/"):
                 if not is_edit:
                     self.state.save_message(chat_id, msg["message_id"], author, text)
@@ -150,7 +153,11 @@ class GroceryBot:
         if not text:
             return
         if text.startswith("/"):
+            if self.setup_state.get(chat_id):
+                self.setup_state.pop(chat_id, None)
             self.cmd(chat_id, msg, text)
+        elif self.setup_state.get(chat_id):
+            self.handle_setup_step(chat_id, msg, text)
         elif chat.get("type") in ("group", "supergroup"):
             if self.handle_followup(chat_id, text, msg):
                 return
@@ -250,6 +257,8 @@ class GroceryBot:
             self.cmd_triggers(chat_id, arg)
         elif cmd == "accounts":
             self.cmd_accounts(chat_id, arg)
+        elif cmd == "accounts_vkusvill_set":
+            self.cmd_vkusvill_setup(chat_id)
         else:
             self.send(chat_id, "Неизвестная команда. /help")
 
@@ -594,6 +603,56 @@ class GroceryBot:
             "• /accounts connect lenta — нужна ли авторизация в Ленте",
         ]
         self.send(chat_id, "\n".join(lines))
+
+    def _delete_message(self, chat_id: int, message_id):
+        try:
+            self.api.call_json("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+        except Exception:
+            pass
+
+    def cmd_vkusvill_setup(self, chat_id: int):
+        """Start the step-by-step OAuth credentials dialog (client_id, then secret)."""
+        self.setup_state[chat_id] = {"step": "client_id"}
+        self.send(
+            chat_id,
+            "Подключение ВкусВилл: шаг 1 из 2.\n"
+            "Пришлите client_id отдельным сообщением (без команды).\n\n"
+            "Где взять: зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/ "
+            "(Redirect URI: http://157.228.141.19:8080/callback). "
+            "client_id и client_secret приходят на почту, которую вы указывали при регистрации.",
+        )
+
+    def handle_setup_step(self, chat_id: int, msg: dict, text: str):
+        st = self.setup_state.get(chat_id) or {}
+        step = st.get("step")
+        value = (text or "").strip()
+        if step == "client_id":
+            st["client_id"] = value
+            st["step"] = "secret"
+            self.setup_state[chat_id] = st
+            self.send(
+                chat_id,
+                "Шаг 2 из 2. Теперь пришлите client_secret отдельным сообщением.\n"
+                "(Он тоже в письме от ВкусВилла.)",
+            )
+            return
+        if step == "secret":
+            cid = st.get("client_id", "")
+            csec = value
+            # remove the user's secret message to keep the chat cleaner
+            self._delete_message(chat_id, msg.get("message_id"))
+            res = self.oauth.verify_client(cid, csec)
+            self.setup_state.pop(chat_id, None)
+            if res.get("ok"):
+                self.oauth.set_client(chat_id, cid, csec,
+                                      "http://157.228.141.19:8080/callback")
+                self.send(chat_id, "Креды подошли — сохранил их в профиле этого чата (в Telegram).\n"
+                                   "Теперь: /accounts connect vkusvill")
+            else:
+                self.send(chat_id, f"Креды не подошли ({res.get('error')}). Проверьте client_id и client_secret "
+                                   "и повторите: /accounts_vkusvill_set")
+            return
+        self.setup_state.pop(chat_id, None)
 
     def _set_oauth_state(self, chat_id: int, state: dict):
         """Persist OAuth secrets/tokens in the CHAT profile (Telegram, pinned file)."""

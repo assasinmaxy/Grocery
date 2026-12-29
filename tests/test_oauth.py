@@ -323,3 +323,105 @@ def test_main_survives_set_commands_failure(monkeypatch):
     monkeypatch.setattr(gb, "GroceryBot", Bot)
     with pytest.raises(StopPolling):
         gb.main()
+
+
+def test_setup_dialog_success_checks_and_saves(monkeypatch):
+    from tests.test_bot import FakeAPI as F, SeqProvider
+    from grocery.bot import GroceryBot
+    api = F()
+    deleted = []
+    api.call_json = lambda method, payload: (deleted.append((method, payload)) if method == "deleteMessage" else None) or {"ok": True}
+    bot = GroceryBot(token="x", db_path=":memory:", api=api,
+                     providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
+                                "lenta": SeqProvider("lenta", "Лента", {})})
+    calls = {}
+    def fake_verify(cid, csec):
+        calls["cid"], calls["csec"] = cid, csec
+        return {"ok": True, "status": 200, "error": None}
+    monkeypatch.setattr(bot.oauth, "verify_client", fake_verify)
+
+    bot.handle_update({"update_id": 1, "message": {"message_id": 10, "chat": {"id": 1, "type": "group"},
+                                                   "from": {"id": 5, "username": "u"}, "text": "/accounts_vkusvill_set"}})
+    assert "client_id" in api.sent[-1][1]
+    bot.handle_update({"update_id": 2, "message": {"message_id": 11, "chat": {"id": 1, "type": "group"},
+                                                   "from": {"id": 5, "username": "u"}, "text": "MYCID"}})
+    assert "client_secret" in api.sent[-1][1]
+    bot.handle_update({"update_id": 3, "message": {"message_id": 12, "chat": {"id": 1, "type": "group"},
+                                                   "from": {"id": 5, "username": "u"}, "text": "MYSECRET"}})
+    assert calls == {"cid": "MYCID", "csec": "MYSECRET"}
+    assert "подошли" in api.sent[-1][1]
+    assert bot.profile(1)["oauth"]["client_id"] == "MYCID"
+    assert bot.profile(1)["oauth"]["client_secret"] == "MYSECRET"
+    # message with the secret is deleted
+    assert any(m == "deleteMessage" and p.get("message_id") == 12 for m, p in deleted)
+    # dialog state is cleared, next plain message is not treated as a secret
+    assert not bot.setup_state.get(1)
+
+
+def test_setup_dialog_bad_creds(monkeypatch):
+    from tests.test_bot import FakeAPI as F, SeqProvider
+    from grocery.bot import GroceryBot
+    api = F()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api,
+                     providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
+                                "lenta": SeqProvider("lenta", "Лента", {})})
+    monkeypatch.setattr(bot.oauth, "verify_client",
+                        lambda cid, csec: {"ok": False, "status": 401, "error": "invalid_client"})
+    bot.handle_update({"update_id": 1, "message": {"message_id": 1, "chat": {"id": 2, "type": "group"},
+                                                   "from": {"id": 5, "username": "u"}, "text": "/accounts_vkusvill_set"}})
+    bot.handle_update({"update_id": 2, "message": {"message_id": 2, "chat": {"id": 2, "type": "group"},
+                                                   "from": {"id": 5, "username": "u"}, "text": "CID"}})
+    bot.handle_update({"update_id": 3, "message": {"message_id": 3, "chat": {"id": 2, "type": "group"},
+                                                   "from": {"id": 5, "username": "u"}, "text": "BAD"}})
+    assert "не подошли" in api.sent[-1][1] and "invalid_client" in api.sent[-1][1]
+    assert "oauth" not in bot.profile(2) or not bot.profile(2)["oauth"].get("client_secret")
+
+
+def test_slash_command_aborts_dialog():
+    from tests.test_bot import FakeAPI as F, SeqProvider
+    from grocery.bot import GroceryBot
+    api = F()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api,
+                     providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
+                                "lenta": SeqProvider("lenta", "Лента", {})})
+    bot.handle_update({"update_id": 1, "message": {"message_id": 1, "chat": {"id": 3, "type": "group"},
+                                                   "from": {"id": 5, "username": "u"}, "text": "/accounts_vkusvill_set"}})
+    assert bot.setup_state.get(3)
+    bot.handle_update({"update_id": 2, "message": {"message_id": 2, "chat": {"id": 3, "type": "group"},
+                                                   "from": {"id": 5, "username": "u"}, "text": "/help"}})
+    assert not bot.setup_state.get(3)
+
+
+def test_verify_client_ok_and_bad(monkeypatch):
+    class R:
+        def __init__(self, b, status=200): self.b = b; self.status = status
+        def read(self): return self.b
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    monkeypatch.setattr("grocery.oauth.urllib.request.urlopen",
+                        lambda req, timeout=20: R(json.dumps({"access_token": "x"}).encode()))
+    m = _mgr(None)
+    assert m.verify_client("cid", "sec")["ok"] is True
+    import urllib.error
+    def boom(req, timeout=20):
+        raise urllib.error.HTTPError(req.full_url, 401, "no", {}, __import__("io").BytesIO(b'{"error":"invalid_client"}'))
+    monkeypatch.setattr("grocery.oauth.urllib.request.urlopen", boom)
+    res = m.verify_client("cid", "bad")
+    assert res["ok"] is False and res["error"] == "invalid_client"
+
+
+def test_setup_dialog_messages_not_saved_as_products(monkeypatch):
+    from tests.test_bot import FakeAPI as F, SeqProvider
+    from grocery.bot import GroceryBot
+    api = F()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api,
+                     providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
+                                "lenta": SeqProvider("lenta", "Лента", {})})
+    monkeypatch.setattr(bot.oauth, "verify_client", lambda c, s: {"ok": True, "error": None})
+    bot.handle_update({"update_id": 1, "message": {"message_id": 1, "chat": {"id": 7, "type": "group"},
+                                                   "from": {"id": 5, "username": "u"}, "text": "/accounts_vkusvill_set"}})
+    bot.handle_update({"update_id": 2, "message": {"message_id": 2, "chat": {"id": 7, "type": "group"},
+                                                   "from": {"id": 5, "username": "u"}, "text": "CID"}})
+    bot.handle_update({"update_id": 3, "message": {"message_id": 3, "chat": {"id": 7, "type": "group"},
+                                                   "from": {"id": 5, "username": "u"}, "text": "SEC"}})
+    assert bot.state.get_messages(7) == []

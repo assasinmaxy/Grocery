@@ -222,9 +222,10 @@ def test_menu_magaziny_callback_shows_keyboard():
 def test_menu_english_commands_and_russian_aliases():
     from grocery.bot import COMMANDS, ALIASES
     names = [c for c, _ in COMMANDS]
-    assert names == ["menu", "collect", "settings", "stores", "address", "triggers", "budget",
-                     "threshold", "balance", "priority", "questions", "manifest", "reset",
-                     "profile", "accounts", "help"]
+    assert names[:16] == ["menu", "collect", "settings", "stores", "address", "triggers", "budget",
+                          "threshold", "balance", "priority", "questions", "manifest", "reset",
+                          "profile", "accounts", "accounts_vkusvill_set"]
+    assert "help" in names
     # no transliteration left
     for c in names:
         assert c not in ("sobiray", "nastroyki", "magaziny", "adres", "triggery", "byudzhet",

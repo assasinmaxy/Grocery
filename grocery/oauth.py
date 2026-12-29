@@ -90,6 +90,28 @@ class OAuthManager:
             return OAuthConfig.from_state(st, default_redirect=self.config.redirect_uri)
         return self.config
 
+    def verify_client(self, client_id: str, client_secret: str) -> dict:
+        """Cheap credentials check: client_credentials grant. 401/invalid_client -> bad creds."""
+        data = urllib.parse.urlencode({
+            "grant_type": "client_credentials",
+            "client_id": client_id,
+            "client_secret": client_secret,
+        }).encode()
+        req = urllib.request.Request(TOKEN_URL, data=data,
+                                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                body = json.loads(r.read().decode())
+                return {"ok": bool(body.get("access_token")), "status": r.status, "error": None}
+        except urllib.error.HTTPError as e:
+            try:
+                body = json.loads(e.read().decode())
+            except Exception:
+                body = {}
+            return {"ok": False, "status": e.code, "error": body.get("error") or f"http_{e.code}"}
+        except Exception as e:
+            return {"ok": False, "status": 0, "error": str(e)}
+
     def set_client(self, chat_id, client_id: str, client_secret: str, redirect_uri: str = "",
                    scope: str = ""):
         self._update_state(chat_id, client_id=client_id, client_secret=client_secret,
