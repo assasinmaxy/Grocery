@@ -908,10 +908,9 @@ def test_llm_json_bad_types_and_headers(monkeypatch):
 
 def test_oauth_verify_client_and_callback_errors(monkeypatch):
     oa = OAuthManager(OAuthConfig(), get_state=lambda cid: {}, set_state=lambda cid, st: None)
-    # verify_client with empty client_id/secret returns ok=True only in offline stub; handle_callback rejects errors
     assert isinstance(oa.verify_client("", ""), dict)
-    assert oa.handle_callback({"error": "access_denied", "state": "s"}) is None
-    assert oa.handle_callback({"code": "c", "state": "unknown"}) is None
+    assert oa.handle_callback({"error": "access_denied", "state": "s"})["ok"] is False
+    assert oa.handle_callback({"code": "c", "state": "unknown"})["ok"] is False
 
 
 def test_bot_num_and_stores_and_manifest_callbacks():
