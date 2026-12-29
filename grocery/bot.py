@@ -71,6 +71,7 @@ class GroceryBot:
         self.pending: Dict[int, dict] = {}
         self.pending_questions: Dict[int, Dict[str, dict]] = {}
         self.pending_finalize: Dict[int, dict] = {}
+        self.pending_fav: Dict[int, dict] = {}
         self.last_cart: Dict[int, dict] = {}
         self.setup_state: Dict[int, dict] = {}
         self._last_sched: Dict[int, str] = {}
@@ -319,6 +320,7 @@ class GroceryBot:
     def menu_keyboard(self, chat_id: int):
         rows = [
             [{"text": "Собрать сейчас", "callback_data": "menu:collect"}],
+            [{"text": "Подобрать любимый продукт", "callback_data": "menu:favorite"}],
             [{"text": "Манифест предпочтений", "callback_data": "menu:manifest"}],
             [{"text": "Настройки", "callback_data": "menu:settings"}],
             [{"text": "Очистить список продуктов", "callback_data": "menu:reset"}],
@@ -345,6 +347,8 @@ class GroceryBot:
             "Сбор продуктов:\n"
             "- Пишите продукты в чат по одному в сообщении (например: говядина).\n"
             "- Кнопка «Собрать сейчас» (или слово Собирай) сразу собирает корзины и присылает ссылки.\n"
+            "- «Подобрать любимый продукт» — автоматически собирает корзину только во ВкусВилле, "
+            "проверяет её через ИИ и присылает ссылку на самую дорогую позицию с кнопками «Замена» и «Отмена».\n"
             "- «Манифест предпочтений» — просмотр, добавление и удаление приоритетных и запрещённых продуктов.\n"
             "- «Очистить список продуктов» удаляет только накопленные пожелания; настройки и аккаунты сохраняются.\n\n"
             "Раздел «Настройки»:\n"
@@ -651,6 +655,11 @@ class GroceryBot:
         data = cq.get("data", "")
         chat_id = cq["message"]["chat"]["id"]
         mid = cq["message"]["message_id"]
+        if data.startswith("fav:"):
+            action = data.split(":", 1)[1]
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            self._handle_favorite_action(chat_id, mid, action)
+            return
         if data.startswith("q:"):
             # q:<qid>:<yes|no|alt>
             parts = data.split(":")
@@ -687,6 +696,10 @@ class GroceryBot:
                 self._delete_message(chat_id, mid)
                 self._last_menu_msg.pop(chat_id, None)
                 self.run_purchase(chat_id, trigger="command")
+            elif action == "favorite":
+                self._delete_message(chat_id, mid)
+                self._last_menu_msg.pop(chat_id, None)
+                self.run_favorite_pick(chat_id)
             elif action in ("stores", "magaziny"):
                 self.show_stores(chat_id, mid)
             elif action in ("priority", "prioritet"):
@@ -1946,123 +1959,230 @@ class GroceryBot:
                 self._last_sched[chat_id] = key
                 self.run_purchase(chat_id, trigger="schedule")
 
+    def _format_favorite_card(self, best: dict) -> str:
+        price = float(best.get("price") or 0)
+        qty = int(best.get("q") or 1)
+        total = price * qty
+        url = best.get("url") or ""
+        return (
+            f"Самый дорогой товар в корзине ВкусВилла:\n"
+            f"{best.get('name')} — {price:g} ₽ × {qty} = {total:g} ₽\n"
+            f"Назначьте его любимым: {url}"
+        )
+
+    def _favorite_keyboard(self) -> dict:
+        return {"inline_keyboard": [[
+            {"text": "Замена", "callback_data": "fav:alt"},
+            {"text": "Отмена", "callback_data": "fav:cancel"},
+        ]]}
+
+    def run_favorite_pick(self, chat_id: int, run_date: str = "", interactive: bool = True):
+        """Collect VV-only cart automatically (with LLM expand + review, no user questions),
+        find the most expensive line item, and send a link with Замена / Отмена buttons."""
+        self._apply_chat_token(chat_id)
+        p = self.profile(chat_id)
+        msgs = self.state.get_messages(chat_id)
+        if not msgs:
+            if interactive:
+                self.send(chat_id, "Список продуктов пуст.")
+            return None
+        wishes = [w for w in parse_messages(msgs) if not w.unclear]
+        prov = self.providers.get("vkusvill")
+        if not prov or not wishes:
+            if run_date:
+                self.state.add_preflight(chat_id, "", None, "no_wishes", run_date=run_date)
+            if interactive:
+                self.send(chat_id, "Не удалось подобрать любимый продукт во ВкусВилле.")
+            return None
+        progress_mid = self._update_progress(chat_id, None, "Подбор любимого продукта: уточнение запросов...") if interactive else None
+        try:
+            if self.llm and wishes and hasattr(self.llm, "expand_queries"):
+                try:
+                    expanded = self.llm.expand_queries([w.text or w.name for w in wishes])
+                    self.audit.log("fav_expand", {"output": expanded}, chat_id=chat_id)
+                    for w, q in zip(wishes, expanded):
+                        if q and isinstance(q, str) and q.strip():
+                            w.search_query = q.strip()
+                except Exception:
+                    traceback.print_exc()
+            vv_items = []
+            alternatives_by_key: Dict[str, List[dict]] = {}
+            pool = int(p.get("search_pool_size") or 50)
+            for idx_w, w in enumerate(wishes, 1):
+                if progress_mid is not None:
+                    self._update_progress(chat_id, progress_mid, f"Подбор любимого продукта: поиск ({idx_w}/{len(wishes)}) — {w.name}")
+                search_q = getattr(w, "search_query", None) or w.name
+                try:
+                    res = self._search_pool(prov, search_q, pool)
+                    if not res and search_q != w.name:
+                        res = self._search_pool(prov, w.name, pool)
+                except Exception:
+                    res = []
+                if not res:
+                    continue
+                ordered, best_tier = rank_candidates(w, res, p.get("manifest") or [])
+                if not ordered:
+                    continue
+                top = ordered[0]
+                q_amt = compute_order_qty(w, top)
+                wkey = self._wish_key(w)
+                vv_items.append({
+                    "id": top.get("id"),
+                    "name": top.get("name"),
+                    "price": top.get("price") or 0,
+                    "url": top.get("url") or "",
+                    "q": q_amt,
+                    "key": wkey,
+                    "wish_name": w.name,
+                    "wish_text": w.text or w.name,
+                    "tier": best_tier,
+                })
+                if len(ordered) > 1:
+                    alternatives_by_key[wkey] = [
+                        {"id": c.get("id"), "name": c.get("name"), "price": c.get("price") or 0, "url": c.get("url") or "", "q": q_amt, "key": wkey}
+                        for c in ordered[1:6]
+                    ]
+            if self.llm and vv_items and hasattr(self.llm, "review_cart"):
+                wish_list = [w.text or w.name for w in wishes]
+                for it_num in range(1, 6):
+                    if progress_mid is not None:
+                        self._update_progress(chat_id, progress_mid, f"Подбор любимого продукта: проверка ИИ ({it_num}/5)...")
+                    try:
+                        cart_view = [
+                            {"index": i + 1, "wish": it["wish_text"], "name": it["name"], "qty": it["q"], "price": it["price"]}
+                            for i, it in enumerate(vv_items)
+                        ]
+                        review = self.llm.review_cart(wish_list, cart_view)
+                        self.audit.log("fav_review", {"iter": it_num, "review": review}, chat_id=chat_id)
+                    except Exception:
+                        break
+                    if review.get("ok"):
+                        break
+                    repls = review.get("replacements") or []
+                    if not repls:
+                        break
+                    replaced_any = False
+                    for r in repls:
+                        idx = r.get("index")
+                        new_q = (r.get("query") or "").strip()
+                        if not isinstance(idx, int) or idx < 1 or idx > len(vv_items) or not new_q:
+                            continue
+                        cur = vv_items[idx - 1]
+                        try:
+                            cands = self._search_pool(prov, new_q, pool)
+                        except Exception:
+                            cands = []
+                        if not cands:
+                            continue
+                        w_match = next((w for w in wishes if self._wish_key(w) == cur["key"]), None)
+                        if w_match is not None:
+                            old_n = w_match.name
+                            w_match.name = new_q
+                            ordered, best_tier = rank_candidates(w_match, cands, p.get("manifest") or [])
+                            w_match.name = old_n
+                        else:
+                            ordered, best_tier = cands, 0
+                        if ordered and ordered[0].get("id") != cur["id"]:
+                            top = ordered[0]
+                            q_amt = compute_order_qty(w_match, top) if w_match else cur["q"]
+                            vv_items[idx - 1] = {
+                                **cur,
+                                "id": top.get("id"),
+                                "name": top.get("name"),
+                                "price": top.get("price") or 0,
+                                "url": top.get("url") or "",
+                                "q": q_amt,
+                                "tier": best_tier,
+                            }
+                            if len(ordered) > 1:
+                                alternatives_by_key[cur["key"]] = [
+                                    {"id": c.get("id"), "name": c.get("name"), "price": c.get("price") or 0, "url": c.get("url") or "", "q": q_amt, "key": cur["key"]}
+                                    for c in ordered[1:6]
+                                ]
+                            replaced_any = True
+                    if not replaced_any:
+                        break
+            best, best_cost = None, -1.0
+            for it in vv_items:
+                cost = (it.get("price") or 0) * (it.get("q") or 1)
+                if cost > best_cost:
+                    best, best_cost = it, cost
+            if not best:
+                if run_date:
+                    self.state.add_preflight(chat_id, "", None, "not_found", run_date=run_date)
+                if interactive:
+                    self.send(chat_id, "Не удалось подобрать товары во ВкусВилле.")
+                return None
+            # API has no 'set favorite' tool -> ask in chat with link and Замена / Отмена buttons
+            text = self._format_favorite_card(best)
+            if interactive:
+                res = self.send(chat_id, text, reply_markup=self._favorite_keyboard())
+                mid = (res or {}).get("result", {}).get("message_id") if isinstance(res, dict) else None
+                self.pending_fav[chat_id] = {
+                    "items": vv_items,
+                    "best": best,
+                    "alternatives": list(alternatives_by_key.get(best["key"], [])),
+                    "alternatives_by_key": alternatives_by_key,
+                    "message_id": mid,
+                }
+            else:
+                self.send(chat_id, text, reply_markup=self._favorite_keyboard())
+            self.state.add_preflight(chat_id, str(best.get("id")), best.get("name"), "link_sent", run_date=run_date)
+            self.audit.log("fav_sent", {"best": best.get("name"), "cost": best_cost, "url": best.get("url")}, chat_id=chat_id)
+            return text
+        finally:
+            if progress_mid is not None:
+                self._delete_message(chat_id, progress_mid)
+
+    def _handle_favorite_action(self, chat_id: int, message_id: int, action: str):
+        st = self.pending_fav.get(chat_id)
+        if action == "cancel":
+            self.pending_fav.pop(chat_id, None)
+            self._delete_message(chat_id, message_id)
+            self.audit.log("fav_cancelled", {}, chat_id=chat_id)
+            return
+        if action == "alt":
+            if not st:
+                self._delete_message(chat_id, message_id)
+                return
+            alts = st.get("alternatives") or []
+            if not alts:
+                # Fall back to next most expensive item in the assembled VV cart
+                cur_best = st.get("best") or {}
+                seen_ids = st.setdefault("seen_ids", set())
+                seen_ids.add(cur_best.get("id"))
+                rest = [it for it in (st.get("items") or []) if it.get("id") not in seen_ids and it.get("key") != cur_best.get("key")]
+                if not rest:
+                    self.api.call_json("editMessageText", {
+                        "chat_id": chat_id,
+                        "message_id": message_id,
+                        "text": "Других аналогов для любимого продукта не нашлось.",
+                    })
+                    self.pending_fav.pop(chat_id, None)
+                    return
+                rest.sort(key=lambda x: -((x.get("price") or 0) * (x.get("q") or 1)))
+                nxt = rest[0]
+                st["items"] = rest
+                st["alternatives"] = list((st.get("alternatives_by_key") or {}).get(nxt["key"], []))
+            else:
+                nxt = alts.pop(0)
+                st.setdefault("seen_keys", set()).add(nxt.get("key"))
+            st["best"] = nxt
+            self.audit.log("fav_alt", {"new": nxt.get("name"), "price": nxt.get("price")}, chat_id=chat_id)
+            self.api.call_json("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": self._format_favorite_card(nxt),
+                "reply_markup": self._favorite_keyboard(),
+            })
+
     def run_preflight(self, chat_id: int, now: Optional[datetime] = None, run_date: str = ""):
         """24h before scheduled run: try to make the most expensive VV product 'favorite'."""
         p = self.profile(chat_id)
         pre = p.get("loved_product_preflight") or {}
         if not pre.get("enabled", True):
             return None
-        msgs = self.state.get_messages(chat_id)
-        if not msgs:
-            return None  # silence
-        wishes = [w for w in parse_messages(msgs) if not w.unclear]
-        prov = self.providers.get("vkusvill")
-        if not prov or not wishes:
-            if run_date:
-                self.state.add_preflight(chat_id, "", None, "no_wishes", run_date=run_date)
-            return None
-        if self.llm and wishes:
-            try:
-                expanded = self.llm.expand_queries([w.text or w.name for w in wishes])
-                for w, q in zip(wishes, expanded):
-                    if q and isinstance(q, str) and q.strip():
-                        w.search_query = q.strip()
-            except Exception:
-                traceback.print_exc()
-        vv_items = []
-        pool = int(p.get("search_pool_size") or 50)
-        for w in wishes:
-            search_q = getattr(w, "search_query", None) or w.name
-            try:
-                res = self._search_pool(prov, search_q, pool)
-                if not res and search_q != w.name:
-                    res = self._search_pool(prov, w.name, pool)
-            except Exception:
-                res = []
-            if not res:
-                continue
-            ordered, best_tier = rank_candidates(w, res, p.get("manifest") or [])
-            if not ordered:
-                continue
-            top = ordered[0]
-            q_amt = compute_order_qty(w, top)
-            vv_items.append({
-                "id": top.get("id"),
-                "name": top.get("name"),
-                "price": top.get("price") or 0,
-                "url": top.get("url") or "",
-                "q": q_amt,
-                "key": self._wish_key(w),
-                "wish_name": w.name,
-                "wish_text": w.text or w.name,
-                "tier": best_tier,
-            })
-        if self.llm and vv_items:
-            wish_list = [w.text or w.name for w in wishes]
-            for _it in range(5):
-                try:
-                    cart_view = [
-                        {"index": i + 1, "wish": it["wish_text"], "name": it["name"], "qty": it["q"], "price": it["price"]}
-                        for i, it in enumerate(vv_items)
-                    ]
-                    review = self.llm.review_cart(wish_list, cart_view)
-                except Exception:
-                    break
-                if review.get("ok"):
-                    break
-                repls = review.get("replacements") or []
-                if not repls:
-                    break
-                replaced_any = False
-                for r in repls:
-                    idx = r.get("index")
-                    new_q = (r.get("query") or "").strip()
-                    if not isinstance(idx, int) or idx < 1 or idx > len(vv_items) or not new_q:
-                        continue
-                    cur = vv_items[idx - 1]
-                    try:
-                        cands = self._search_pool(prov, new_q, pool)
-                    except Exception:
-                        cands = []
-                    if not cands:
-                        continue
-                    w_match = next((w for w in wishes if self._wish_key(w) == cur["key"]), None)
-                    if w_match is not None:
-                        old_n = w_match.name
-                        w_match.name = new_q
-                        ordered, best_tier = rank_candidates(w_match, cands, p.get("manifest") or [])
-                        w_match.name = old_n
-                    else:
-                        ordered, best_tier = cands, 0
-                    if ordered and ordered[0].get("id") != cur["id"]:
-                        top = ordered[0]
-                        vv_items[idx - 1] = {
-                            **cur,
-                            "id": top.get("id"),
-                            "name": top.get("name"),
-                            "price": top.get("price") or 0,
-                            "url": top.get("url") or "",
-                            "q": compute_order_qty(w_match, top) if w_match else cur["q"],
-                            "tier": best_tier,
-                        }
-                        replaced_any = True
-                if not replaced_any:
-                    break
-        best, best_cost = None, -1.0
-        for it in vv_items:
-            cost = (it.get("price") or 0) * (it.get("q") or 1)
-            if cost > best_cost:
-                best, best_cost = it, cost
-        if not best:
-            if run_date:
-                self.state.add_preflight(chat_id, "", None, "not_found", run_date=run_date)
-            return None
-        # API has no 'set favorite' tool (checked 2026-12-29) -> ask in chat with a link
-        url = best.get("url") or ""
-        text = f"Самый дорогой товар в предполагаемой корзине ВкусВилла: {best.get('name')}. Назначьте его любимым: {url}"
-        self.send(chat_id, text)
-        self.state.add_preflight(chat_id, str(best.get("id")), best.get("name"), "link_sent", run_date=run_date)
-        return text
+        return self.run_favorite_pick(chat_id, run_date=run_date, interactive=False)
 
     def schedule_retry(self, chat_id: int, delay_seconds: int):
         """Delayed re-run (used after 401 'wait 1 hour'). Uses a daemon timer thread."""

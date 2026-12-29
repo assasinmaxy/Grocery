@@ -921,3 +921,89 @@ def test_bot_num_and_stores_and_manifest_callbacks():
     bot.handle_callback({"id": "c2", "data": "menu:reset", "message": {"chat": {"id": 1}, "message_id": 10}})
     bot.handle_callback({"id": "c3", "data": "menu:profile", "message": {"chat": {"id": 1}, "message_id": 10}})
     assert len(api.edited) >= 2
+
+
+def test_favorite_pick_button_alt_and_cancel():
+    api = _FakeAPI()
+
+    class _VV:
+        id = "vkusvill"
+        name = "ВкусВилл"
+
+        def search(self, query, page=1, limit=10):
+            if page > 1:
+                return []
+            if "сыр" in query.lower():
+                return [
+                    {"id": "s1", "name": "Сыр Пармезан 200г", "price": 500, "url": "https://vv/s1", "rating": {"average": 4.9, "count": 500}},
+                    {"id": "s2", "name": "Сыр Пармезан 150г", "price": 400, "url": "https://vv/s2", "rating": {"average": 4.8, "count": 400}},
+                ]
+            if "молоко" in query.lower():
+                return [
+                    {"id": "m1", "name": "Молоко 3.2%", "price": 120, "url": "https://vv/m1", "rating": {"average": 4.9, "count": 300}},
+                ]
+            return []
+
+    class _LLM:
+        def expand_queries(self, wishes):
+            return wishes
+
+        def review_cart(self, wishes, cart):
+            return {"ok": True, "replacements": []}
+
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": _VV()}, api=api, llm=_LLM())
+    # Button exists in main menu
+    labels = [b["text"] for row in bot.menu_keyboard(1)["inline_keyboard"] for b in row]
+    assert "Подобрать любимый продукт" in labels
+
+    # Empty list informs user cleanly
+    bot.handle_callback({"id": "c0", "data": "menu:favorite", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert any("пуст" in t for _, t, _ in api.sent)
+
+    # With items: picks most expensive line item (Сыр 500 ₽ > Молоко 120 ₽), sends Замена / Отмена buttons
+    bot.state.save_message(1, 1, "u", "молоко")
+    bot.state.save_message(1, 2, "u", "сыр")
+    bot.handle_callback({"id": "c1", "data": "menu:favorite", "message": {"chat": {"id": 1}, "message_id": 10}})
+    fav_msgs = [(t, rm) for _, t, rm in api.sent if rm and "inline_keyboard" in rm]
+    assert len(fav_msgs) == 1
+    text, rm = fav_msgs[0]
+    assert "Сыр Пармезан 200г" in text and "https://vv/s1" in text
+    assert [b["text"] for b in rm["inline_keyboard"][0]] == ["Замена", "Отмена"]
+    # Progress message was deleted after completion
+    assert len(api.deleted) >= 2
+
+    # Press "Замена" -> switches to analog Сыр Пармезан 150г
+    bot.handle_callback({"id": "c2", "data": "fav:alt", "message": {"chat": {"id": 1}, "message_id": 50}})
+    assert "Сыр Пармезан 150г" in api.edited[-1][2] and "https://vv/s2" in api.edited[-1][2]
+
+    # Press "Замена" again -> falls back to next most expensive item in cart (Молоко 3.2%)
+    bot.handle_callback({"id": "c3", "data": "fav:alt", "message": {"chat": {"id": 1}, "message_id": 50}})
+    assert "Молоко 3.2%" in api.edited[-1][2]
+
+    # Press "Отмена" -> deletes message and clears pending_fav state
+    bot.handle_callback({"id": "c4", "data": "fav:cancel", "message": {"chat": {"id": 1}, "message_id": 50}})
+    assert (1, 50) in api.deleted
+    assert 1 not in bot.pending_fav
+
+
+def test_favorite_pick_uses_qty_for_total_line_cost():
+    api = _FakeAPI()
+
+    class _VV:
+        id = "vkusvill"
+        name = "ВкусВилл"
+
+        def search(self, query, page=1, limit=10):
+            if page > 1:
+                return []
+            if "молоко" in query.lower():
+                return [{"id": "m1", "name": "Молоко", "price": 100, "url": "https://vv/m1", "rating": {"average": 4.9, "count": 300}}]
+            if "сыр" in query.lower():
+                return [{"id": "s1", "name": "Сыр", "price": 400, "url": "https://vv/s1", "rating": {"average": 4.9, "count": 300}}]
+            return []
+
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": _VV()}, api=api)
+    bot.state.save_message(1, 1, "u", "молоко 10 шт")  # 100 * 10 = 1000 ₽
+    bot.state.save_message(1, 2, "u", "сыр")           # 400 * 1  = 400 ₽
+    txt = bot.run_favorite_pick(1, interactive=True)
+    assert txt is not None and "Молоко" in txt and "1000 ₽" in txt
