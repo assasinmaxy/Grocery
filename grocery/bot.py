@@ -13,7 +13,7 @@ from .rating import rating_score
 from .balance import threshold_choice, find_plan
 from .state import State
 from .stores.vkusvill import VkusVillProvider
-from .stores.lenta import LentaProvider, geocode_address
+from .stores.lenta import LentaProvider, geocode_address, infer_city
 from .llm import LLMClient, LLMError
 from .oauth import OAuthConfig, OAuthManager, make_callback_server, DEFAULT_CALLBACK_PORT
 
@@ -356,7 +356,7 @@ class GroceryBot:
             "- Минимум корзины при разделении — нижняя граница суммы для каждого магазина.\n"
             "- Расписание — дни и время автоматической сборки.\n"
             "- Уровень вопросов — сколько уточнений задавать (все, важные, критичные).\n"
-            "- Адрес доставки — ввод адреса и выбор ближайшего магазина Ленты (из 5 вариантов).\n"
+            "- Адрес доставки — ввод адреса и выбор ближайшего магазина Ленты (5 Супер Лент и 2 Гипер Ленты).\n"
             "- Аккаунты магазинов — подключение ВкусВилла (ключи и вход через браузер); Лента работает анонимно."
         )
 
@@ -623,7 +623,11 @@ class GroceryBot:
             p["lenta_lat"], p["lenta_lon"] = lat, lon
             self.save_profile(chat_id, p)
         try:
-            hubs = prov.resolve_hubs(lat, lon, limit=5)
+            city = infer_city(address)
+            try:
+                hubs = prov.resolve_hubs(lat, lon, limit=7, city=city, super_limit=5, hyper_limit=2)
+            except TypeError:
+                hubs = prov.resolve_hubs(lat, lon, limit=7)
         except Exception:
             hubs = []
         if not hubs:

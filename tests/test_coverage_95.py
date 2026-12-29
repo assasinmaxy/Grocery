@@ -890,6 +890,70 @@ def test_save_profile_does_not_pin_message():
     assert p["profile_message_id"] is not None
 
 
+def test_lenta_resolve_hubs_returns_5_super_and_2_hyper(monkeypatch):
+    from grocery.stores.lenta import haversine_m, infer_city
+    assert infer_city("Москва, Тверская 1") == "Москва"
+    assert infer_city("Санкт-Петербург, Невский 10") == "Санкт-Петербург"
+    assert infer_city("ул. Ленина 5") == "Москва"
+    assert haversine_m(55.75, 37.61, 55.75, 37.61) == 0.0
+
+    lp = LentaProvider()
+    supers = [
+        {"id": str(100 + i), "type": "supermarket", "address": f"ул. Супер {i}", "latitude": 55.75 + i * 0.01, "longitude": 37.61}
+        for i in range(7)
+    ]
+    hypers = [
+        {"id": str(200 + i), "type": "hypermarket", "address": f"ул. Гипер {i}", "latitude": 55.75 + i * 0.02, "longitude": 37.61}
+        for i in range(4)
+    ]
+
+    def fake_call(tool, args):
+        if tool == "storefront_stores_list":
+            if args.get("query") == "supermarket":
+                return {"data": {"total": len(supers), "items": supers}}
+            if args.get("query") == "hypermarket":
+                return {"data": {"total": len(hypers), "items": hypers}}
+        if tool == "storefront_resolve_store":
+            code = int(args["storeCode"])
+            fmt = "super" if code < 200 else "hyper"
+            return {"data": {"hubs": [{"storeId": code + 1000, "format": fmt}]}}
+        return {"data": {}}
+
+    monkeypatch.setattr(lp.client, "call_tool", fake_call)
+    monkeypatch.setattr("grocery.stores.lenta.time.sleep", lambda *a: None)
+    hubs = lp.resolve_hubs(55.75, 37.61, city="Москва", super_limit=5, hyper_limit=2)
+    assert len(hubs) == 7
+    s_hubs = [h for h in hubs if h["format"] == "super"]
+    h_hubs = [h for h in hubs if h["format"] == "hyper"]
+    assert len(s_hubs) == 5
+    assert len(h_hubs) == 2
+    assert s_hubs[0]["distance"] <= s_hubs[-1]["distance"]
+    assert h_hubs[0]["distance"] <= h_hubs[-1]["distance"]
+    assert s_hubs[0]["label"].startswith("Супер Лента ")
+    assert h_hubs[0]["label"].startswith("Гипер Лента ")
+    assert s_hubs[0]["store_id"] == 1100
+    assert h_hubs[0]["store_id"] == 1200
+
+
+def test_lenta_resolve_hubs_fallback_to_resolve_store(monkeypatch):
+    lp = LentaProvider()
+
+    def fake_call(tool, args):
+        if tool == "storefront_stores_list":
+            return {"data": {"total": 0, "items": []}}
+        if tool == "storefront_resolve_store":
+            return {"data": {"hubs": [
+                {"storeId": 10, "format": "super", "address": "Москва, С1", "distance": 500},
+                {"storeId": 20, "format": "hyper", "address": "Москва, Г1", "distance": 1500},
+            ]}}
+        return {}
+
+    monkeypatch.setattr(lp.client, "call_tool", fake_call)
+    hubs = lp.resolve_hubs(55.75, 37.61)
+    assert len(hubs) == 2
+    assert hubs[0]["store_id"] == 10 and hubs[1]["store_id"] == 20
+
+
 def test_llm_helper_methods_and_headers(monkeypatch):
     client = LLMClient(api_key="k")
     monkeypatch.setattr(client, "chat", lambda *a, **k: '[{"name":"сыр","qty":1,"unit":"шт","source_message_id":1}]')

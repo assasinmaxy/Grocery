@@ -271,7 +271,7 @@ def test_lenta_hub_selection_from_address(monkeypatch):
     bot.cmd_address(1, "Москва, Тверская 1")
     kb = api.markups[-1]
     hub_btns = [b for row in kb["inline_keyboard"] for b in row if b["callback_data"].startswith("lenta_hub:")]
-    assert len(hub_btns) == 5
+    assert len(hub_btns) == 6
     bot.handle_callback({"id": "h", "data": "lenta_hub:3", "message": {"chat": {"id": 1}, "message_id": 10}})
     assert bot.profile(1)["lenta_store_id"] == 3
     assert "Гипер Лента" in bot.profile(1)["lenta_hub_name"]

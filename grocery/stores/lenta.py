@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, urllib.parse, urllib.request
+import json, math, time, urllib.parse, urllib.request
 from typing import List, Dict, Any, Optional, Tuple
 from ..store_provider import StoreProvider
 from ..mcp_client import MCPClient
@@ -33,13 +33,40 @@ def geocode_address(address: str, timeout: float = 15.0) -> Optional[Tuple[float
     return None
 
 def format_hub_label(hub: Dict[str, Any]) -> str:
-    fmt = (hub.get("format") or "").lower()
+    fmt = (hub.get("format") or hub.get("type") or "").lower()
+    if fmt == "hypermarket":
+        fmt = "hyper"
+    elif fmt == "supermarket":
+        fmt = "super"
     prefix = FORMAT_LABELS.get(fmt, "Лента")
     addr = (hub.get("address") or "").strip()
     # drop redundant "Москва, " prefix so buttons fit better on mobile
     if addr.lower().startswith("москва,"):
         addr = addr[7:].strip()
     return f"{prefix} {addr}".strip()
+
+
+def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+def infer_city(address: str) -> str:
+    raw = (address or "").strip()
+    if not raw:
+        return "Москва"
+    first = raw.split(",", 1)[0].strip()
+    low = first.lower()
+    if low.startswith(("г.", "г ")):
+        first = first[2:].strip()
+    # If first token looks like a street ("ул.", "пр-т", "ш.", etc.), default to Москва
+    if any(low.startswith(p) for p in ("ул", "пр-", "пр.", "просп", "пер", "ш.", "шосс", "бул", "наб", "пл.")):
+        return "Москва"
+    return first or "Москва"
 
 class LentaProvider(StoreProvider):
     id = "lenta"
@@ -63,8 +90,93 @@ class LentaProvider(StoreProvider):
         self.latitude = latitude
         self.longitude = longitude
 
-    def resolve_hubs(self, latitude: float, longitude: float, limit: int = 5) -> List[Dict[str, Any]]:
-        """Return up to `limit` nearest Lenta delivery hubs sorted by distance."""
+    def _list_stores_by_type(self, city: str, store_type: str, max_pages: int = 15) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for page in range(1, max_pages + 1):
+            try:
+                res = self.client.call_tool(
+                    "storefront_stores_list",
+                    {"city": city, "query": store_type, "page": page},
+                )
+            except Exception:
+                break
+            data = res.get("data", res) if isinstance(res, dict) else {}
+            items = list(data.get("items") or []) if isinstance(data, dict) else []
+            if not items:
+                break
+            for it in items:
+                sid = str(it.get("id") or "")
+                if sid and sid not in seen and (it.get("type") or "").lower() == store_type:
+                    seen.add(sid)
+                    out.append(it)
+            total = int(data.get("total") or 0) if isinstance(data, dict) else 0
+            if page * 10 >= total:
+                break
+            if page < max_pages:
+                time.sleep(0.08)
+        return out
+
+    def _resolve_store_id(self, store_code: str, target_fmt: str) -> Optional[int]:
+        try:
+            res = self.client.call_tool("storefront_resolve_store", {"storeCode": str(store_code)})
+            data = res.get("data", res) if isinstance(res, dict) else {}
+            hubs = list(data.get("hubs") or []) if isinstance(data, dict) else []
+            for h in hubs:
+                if (h.get("format") or "").lower() == target_fmt:
+                    sid = h.get("storeId") or h.get("aliasId") or h.get("id")
+                    if sid is not None:
+                        return int(sid)
+        except Exception:
+            pass
+        try:
+            return int(store_code)
+        except Exception:
+            return None
+
+    def resolve_hubs(self, latitude: float, longitude: float, limit: int = 7,
+                     city: Optional[str] = None, super_limit: int = 5, hyper_limit: int = 2) -> List[Dict[str, Any]]:
+        """Return nearest `super_limit` (5) Супер Лента and `hyper_limit` (2) Гипер Лента hubs.
+
+        Falls back to `storefront_resolve_store(lat, lon)` if the store list is unavailable.
+        """
+        city_name = (city or "Москва").strip() or "Москва"
+        supers = self._list_stores_by_type(city_name, "supermarket", max_pages=15)
+        hypers = self._list_stores_by_type(city_name, "hypermarket", max_pages=5)
+
+        if supers or hypers:
+            def _pick(rows: List[Dict[str, Any]], fmt: str, count: int) -> List[Dict[str, Any]]:
+                scored = []
+                for it in rows:
+                    try:
+                        d = haversine_m(float(latitude), float(longitude), float(it["latitude"]), float(it["longitude"]))
+                    except Exception:
+                        continue
+                    scored.append((d, it))
+                scored.sort(key=lambda t: t[0])
+                picked = []
+                for d, it in scored[:count]:
+                    code = str(it.get("id") or "")
+                    if not code:
+                        continue
+                    sid = self._resolve_store_id(code, fmt)
+                    if sid is None:
+                        continue
+                    addr = (it.get("address") or "").strip()
+                    picked.append({
+                        "store_id": int(sid),
+                        "format": fmt,
+                        "address": addr,
+                        "distance": round(d),
+                        "label": format_hub_label({"format": fmt, "address": addr}),
+                    })
+                return picked
+
+            result = _pick(supers, "super", super_limit) + _pick(hypers, "hyper", hyper_limit)
+            if result:
+                return result
+
+        # Fallback: single hub per format from storefront_resolve_store(lat, lon)
         res = self.client.call_tool(
             "storefront_resolve_store",
             {"latitude": float(latitude), "longitude": float(longitude)},
