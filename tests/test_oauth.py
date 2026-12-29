@@ -128,9 +128,8 @@ def test_provider_set_token_sets_header():
 
 
 def test_bot_connect_vkusvill_sends_oauth_link(monkeypatch, tmp_path):
-    from tests.test_bot import FakeAPI, SeqProvider, _prod
+    from tests.test_bot import FakeAPI as F, SeqProvider
     from grocery.bot import GroceryBot
-    from tests.test_bot import FakeAPI as F
     api = F()
     bot = GroceryBot(token="x", db_path=":memory:", api=api,
                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
@@ -140,8 +139,8 @@ def test_bot_connect_vkusvill_sends_oauth_link(monkeypatch, tmp_path):
     bot.oauth.get_state = lambda cid: (bot.profile(cid).get("oauth") or {})
     bot.oauth.set_state = lambda cid, st: bot.profile(cid).__setitem__("oauth", st)
     bot.cmd(1, {}, "/accounts connect vkusvill")
-    txt = api.sent[-1][1]
-    assert "oauth2/auth" in txt and "code_challenge" in txt
+    url = api.markups[-1]["inline_keyboard"][0][0]["url"]
+    assert "oauth2/auth" in url and "code_challenge" in url
 
 
 def test_bot_oauth_code_command(monkeypatch, tmp_path):
@@ -238,10 +237,10 @@ def test_bot_accounts_set_stores_secrets_in_chat_profile(tmp_path):
     assert p["oauth"]["client_id"] == "CID"
     assert p["oauth"]["client_secret"] == "CSECRET"
     assert "CID" in saved[-1] and "CSECRET" in saved[-1]   # secrets go into the chat profile file
-    assert "сохранены" in api.sent[-1][1].lower()
+    assert "ключи сохранены" in api.sent[-1][1].lower()
     # now connect works without env config
     bot.cmd(1, {}, "/accounts connect vkusvill")
-    assert "oauth2/auth" in api.sent[-1][1]
+    assert "oauth2/auth" in api.markups[-1]["inline_keyboard"][0][0]["url"]
 
 
 def test_bot_accounts_set_bad_args():
@@ -252,9 +251,9 @@ def test_bot_accounts_set_bad_args():
                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
                                 "lenta": SeqProvider("lenta", "Лента", {})})
     bot.cmd(1, {}, "/accounts set vkusvill onlyid")
-    assert "client_id" in api.sent[-1][1]
+    assert "Аккаунты магазинов" in api.sent[-1][1]
     bot.cmd(1, {}, "/accounts set unknown a b")
-    assert "Укажите магазин" in api.sent[-1][1]
+    assert "Аккаунты магазинов" in api.sent[-1][1]
 
 
 def test_bot_accounts_status_shows_secrets_line():
@@ -296,7 +295,7 @@ def test_secrets_survive_restart_via_chat_profile():
                                  "lenta": SeqProvider("lenta", "Лента", {})})
     assert bot2.oauth.chat_config(1).client_id == "CID"
     bot2.cmd(1, {}, "/accounts connect vkusvill")
-    assert "oauth2/auth" in api.sent[-1][1]
+    assert "oauth2/auth" in api.markups[-1]["inline_keyboard"][0][0]["url"]
 
 
 def test_no_token_files_on_disk(tmp_path, monkeypatch):
@@ -349,7 +348,7 @@ def test_setup_dialog_success_checks_and_saves(monkeypatch):
     bot.handle_update({"update_id": 3, "message": {"message_id": 12, "chat": {"id": 1, "type": "group"},
                                                    "from": {"id": 5, "username": "u"}, "text": "MYSECRET"}})
     assert calls == {"cid": "MYCID", "csec": "MYSECRET"}
-    assert "подошли" in api.sent[-1][1]
+    assert "ключи сохранены" in api.all_texts()[-1]
     assert bot.profile(1)["oauth"]["client_id"] == "MYCID"
     assert bot.profile(1)["oauth"]["client_secret"] == "MYSECRET"
     # message with the secret is deleted
@@ -461,12 +460,8 @@ def test_accounts_login_button_and_logout():
                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
                                 "lenta": SeqProvider("lenta", "Лента", {})})
     bot.profile(1)["oauth"] = {"client_id": "CID", "client_secret": "SEC"}
-    markups = []
-    api.send_message = lambda chat_id, text, **kw: (markups.append(kw.get("reply_markup")),
-                                                    api.sent.append((chat_id, text)),
-                                                    {"ok": True, "result": {"message_id": 1}})[2]
     bot.handle_callback({"id": "c", "data": "acc:vk_login", "message": {"chat": {"id": 1}, "message_id": 5}})
-    url = markups[-1]["inline_keyboard"][0][0]["url"]
+    url = api.edited[-1][2]["inline_keyboard"][0][0]["url"]
     assert "oauth2/auth" in url and url.startswith("https://oauth.vkusvill.ru/")
 
     bot.oauth.save_tokens(1, {"access_token": "AT"})
@@ -482,7 +477,7 @@ def test_accounts_help_and_refresh_callbacks():
                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
                                 "lenta": SeqProvider("lenta", "Лента", {})})
     bot.handle_callback({"id": "c", "data": "acc:vk_help", "message": {"chat": {"id": 1}, "message_id": 5}})
-    assert "Зарегистрируйте" in api.sent[-1][1]
+    assert "Зарегистрируйте" in api.edited[-1][1]
     bot.handle_callback({"id": "c2", "data": "acc:refresh", "message": {"chat": {"id": 1}, "message_id": 6}})
     # refresh edits the existing message (editMessageText), so check the API call
     assert any(m == "editMessageText" for m, _ in api.callbacks)

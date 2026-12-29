@@ -5,14 +5,23 @@ from grocery.store_provider import StoreProvider
 class FakeAPI:
     def __init__(self):
         self.sent = []
+        self.markups = []
+        self.edited = []
         self.docs = []
         self.callbacks = []
     def send_message(self, chat_id, text, **kw):
-        self.sent.append((chat_id, text)); return {"ok": True, "result": {"message_id": len(self.sent)}}
+        self.sent.append((chat_id, text))
+        self.markups.append(kw.get("reply_markup"))
+        return {"ok": True, "result": {"message_id": len(self.sent)}}
     def send_document(self, chat_id, filename, content, caption=None):
         self.docs.append((chat_id, filename, content)); return {"ok": True, "result": {"message_id": 1, "document": {"file_id": "f"}}}
     def call_json(self, method, payload):
-        self.callbacks.append((method, payload)); return {"ok": True}
+        self.callbacks.append((method, payload))
+        if method == "editMessageText":
+            self.edited.append((payload.get("chat_id"), payload.get("text"), payload.get("reply_markup")))
+        return {"ok": True}
+    def all_texts(self):
+        return [t for _, t in self.sent] + [t for _, t, _ in self.edited]
     def get_updates(self, offset=None, timeout=25):
         return []
     def set_my_commands(self, cmds):
@@ -44,7 +53,7 @@ def make_bot():
 def test_help():
     bot, api = make_bot()
     bot.cmd(1, {}, "/help")
-    assert api.sent and "Команды" in api.sent[0][1]
+    assert api.sent and "кнопками" in api.sent[0][1]
 
 def test_sobiray_no_messages_silent():
     bot, api = make_bot()
@@ -190,7 +199,7 @@ def test_priority():
 def test_unknown_command():
     bot, api, vv, ln = _bot_with({}, {})
     bot.cmd(1, {}, "/foobar")
-    assert "Неизвестная команда" in api.sent[-1][1]
+    assert "Главное меню" in api.sent[-1][1]
 
 def test_address():
     bot, api, vv, ln = _bot_with({}, {})

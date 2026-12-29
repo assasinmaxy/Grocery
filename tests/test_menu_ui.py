@@ -1,0 +1,135 @@
+import re
+from tests.test_bot import FakeAPI, SeqProvider, GroceryBot, _prod
+
+
+def _bot():
+    api = FakeAPI()
+    vv = SeqProvider("vkusvill", "ВкусВилл", {"говядина": [_prod(1, 1000)]})
+    ln = SeqProvider("lenta", "Лента", {"говядина": [_prod(2, 900)]})
+    bot = GroceryBot(token="x", db_path=":memory:", api=api, providers={"vkusvill": vv, "lenta": ln})
+    return bot, api, vv, ln
+
+
+def _deleted_ids(api):
+    return [p.get("message_id") for m, p in api.callbacks if m == "deleteMessage"]
+
+
+def test_menu_no_emojis_and_no_slash_prompts_anywhere():
+    bot, api, _, _ = _bot()
+    # open every submenu
+    for action in ("main", "stores", "priority", "budget", "threshold", "balance",
+                   "triggers", "questions", "manifest", "address", "accounts", "settings", "profile", "help"):
+        bot.handle_callback({"id": "c", "data": f"menu:{action}", "message": {"chat": {"id": 1}, "message_id": 10}})
+    texts = [t for _, t, _ in api.edited] + [t for _, t in api.sent]
+    for txt in texts:
+        assert not re.search(r'[\U0001F300-\U0001FAFF\u2600-\u27BF]', txt), txt
+        # no "/" commands instructed to user (allow URLs http:// / https:// and A/B)
+        cleaned = re.sub(r'https?://\S+|A/B', '', txt)
+        assert not re.search(r'(?:^|\s)/[a-zA-Zа-яА-ЯёЁ_]+', cleaned), f"Slash command found in UI text: {txt}"
+    # check all button labels
+    for _, _, kb in api.edited:
+        if not kb:
+            continue
+        for row in kb.get("inline_keyboard", []):
+            for btn in row:
+                assert not re.search(r'[\U0001F300-\U0001FAFF\u2600-\u27BF]', btn["text"]), btn["text"]
+
+
+def test_every_submenu_has_back_button_and_returns_to_main():
+    bot, api, _, _ = _bot()
+    for action in ("stores", "priority", "budget", "threshold", "balance",
+                   "triggers", "questions", "manifest", "address", "accounts", "settings", "profile", "help"):
+        bot.handle_callback({"id": "c", "data": f"menu:{action}", "message": {"chat": {"id": 1}, "message_id": 10}})
+        kb = api.edited[-1][2]
+        backs = [b for row in kb["inline_keyboard"] for b in row if b["text"] == "Назад"]
+        assert backs, f"{action} submenu has no Back button"
+        bot.handle_callback({"id": "c2", "data": backs[0]["callback_data"], "message": {"chat": {"id": 1}, "message_id": 10}})
+        assert "Главное меню" in api.edited[-1][1]
+
+
+def test_button_settings_and_presets():
+    bot, api, _, _ = _bot()
+    bot.handle_callback({"id": "c", "data": "prio:lenta", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["store_priority"][0] == "lenta"
+
+    bot.handle_callback({"id": "c", "data": "num:budget:10000", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["budget"] == 10000.0
+
+    bot.handle_callback({"id": "c", "data": "num:switch_threshold:5000", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["switch_threshold"] == 5000.0
+
+    bot.handle_callback({"id": "c", "data": "sched:mon,thu:18:00", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["schedule"] == {"days": ["mon", "thu"], "time": "18:00"}
+
+    bot.handle_callback({"id": "c", "data": "qlevel:important", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["question_level"] == "important"
+
+    bot.profile(1)["manifest"] = [{"item": "сыр", "level": "forbidden"}]
+    bot.handle_callback({"id": "c", "data": "man:reset", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["manifest"] == []
+
+
+def test_text_prompts_for_all_inputs_and_cleanup():
+    bot, api, _, _ = _bot()
+
+    def send_text(kind, text, mid_user=100):
+        bot.handle_callback({"id": "c", "data": f"ask:{kind}", "message": {"chat": {"id": 1}, "message_id": 10}})
+        prompt_mid = bot.setup_state[1]["prompt_msg"]
+        bot.handle_update({"update_id": mid_user, "message": {
+            "message_id": mid_user, "chat": {"id": 1, "type": "group"},
+            "from": {"id": 5, "username": "u"}, "text": text}})
+        deleted = _deleted_ids(api)
+        assert mid_user in deleted, f"user input msg for {kind} should be deleted"
+        assert prompt_mid in deleted, f"bot prompt msg for {kind} should be deleted"
+        assert not bot.setup_state.get(1)
+        assert bot.state.get_messages(1) == [], "input text must not be saved as grocery wish"
+
+    send_text("address", "Москва, Тверская 10", 101)
+    assert bot.profile(1)["address"] == "Москва, Тверская 10"
+
+    send_text("budget", "7500", 102)
+    assert bot.profile(1)["budget"] == 7500.0
+
+    send_text("threshold", "4200", 103)
+    assert bot.profile(1)["switch_threshold"] == 4200.0
+
+    send_text("balance:lenta", "1500", 104)
+    assert bot.profile(1)["balance_min_cart"]["lenta"] == 1500.0
+
+    send_text("schedule", "wed,fri 19:00", 105)
+    assert bot.profile(1)["schedule"] == {"days": ["wed", "fri"], "time": "19:00"}
+
+    send_text("manifest_boost", "говядина", 106)
+    assert {"item": "говядина", "level": "boosted"} in bot.profile(1)["manifest"]
+
+    send_text("manifest_forbid", "лук", 107)
+    assert {"item": "лук", "level": "forbidden"} in bot.profile(1)["manifest"]
+
+
+def test_menu_command_deletes_user_slash_message_and_old_profile_doc():
+    bot, api, _, _ = _bot()
+    bot.handle_update({"update_id": 1, "message": {
+        "message_id": 55, "chat": {"id": 1, "type": "group"},
+        "from": {"id": 5, "username": "u"}, "text": "/menu"}})
+    assert 55 in _deleted_ids(api)
+    # saving profile a second time deletes old profile_message_id
+    bot.save_profile(1, bot.profile(1))
+    bot.save_profile(1, bot.profile(1))
+    assert 1 in _deleted_ids(api)
+
+
+def test_cancel_prompt_cleans_up_bot_prompt():
+    bot, api, _, _ = _bot()
+    bot.handle_callback({"id": "c", "data": "ask:address", "message": {"chat": {"id": 1}, "message_id": 10}})
+    pmid = bot.setup_state[1]["prompt_msg"]
+    bot.handle_callback({"id": "c2", "data": "menu:main", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert pmid in _deleted_ids(api)
+    assert not bot.setup_state.get(1)
+
+
+def test_show_profile_masks_secrets():
+    bot, api, _, _ = _bot()
+    bot.profile(1)["oauth"] = {"client_id": "CID", "client_secret": "SUPERSECRET", "tokens": {"access_token": "AT"}}
+    bot.show_profile(1, edit_message_id=10)
+    txt = api.edited[-1][1]
+    assert "SUPERSECRET" not in txt and "AT" not in txt and "CID" in txt

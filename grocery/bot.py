@@ -22,22 +22,7 @@ class AuthError(RuntimeError):
 
 
 COMMANDS = [
-    ("menu", "Меню — кнопки"),
-    ("collect", "Собрать корзины сейчас"),
-    ("settings", "Настройки чата"),
-    ("stores", "Магазины для закупки"),
-    ("address", "Адрес доставки"),
-    ("triggers", "Триггеры запуска"),
-    ("budget", "Бюджет"),
-    ("threshold", "Порог режима A/B"),
-    ("balance", "Порог балансировки по магазинам"),
-    ("priority", "Приоритет магазинов"),
-    ("questions", "Уровень уточняющих вопросов"),
-    ("manifest", "Манифест предпочтений"),
-    ("reset", "Сбросить список продуктов"),
-    ("profile", "Показать профиль чата"),
-    ("accounts", "Аккаунты и подключение магазинов"),
-    ("help", "Справка"),
+    ("menu", "Главное меню"),
 ]
 
 # Telegram command names can only be Latin [a-z0-9_]; the menu therefore uses
@@ -120,6 +105,9 @@ class GroceryBot:
             content = to_yaml(profile).encode("utf-8")
             res = self.api.send_document(chat_id, "profile.yaml", content, caption="Профиль чата (обновлён)")
             if res.get("ok"):
+                old_pid = profile.get("profile_message_id")
+                if old_pid:
+                    self._delete_message(chat_id, old_pid)
                 profile["profile_message_id"] = res["result"]["message_id"]
                 profile["profile_file_id"] = res["result"].get("document", {}).get("file_id")
                 try:
@@ -140,7 +128,6 @@ class GroceryBot:
         chat_id = chat.get("id")
         text = msg.get("text") or msg.get("caption") or ""
         is_edit = "edited_message" in upd
-        is_delete = False
         author = (msg.get("from") or {}).get("username") or str((msg.get("from") or {}).get("id"))
         in_setup = bool(self.setup_state.get(chat_id))
         if chat.get("type") in ("group", "supergroup") and not in_setup:
@@ -153,7 +140,7 @@ class GroceryBot:
             return
         if text.startswith("/"):
             if self.setup_state.get(chat_id):
-                self.setup_state.pop(chat_id, None)
+                self._cleanup_setup(chat_id)
             self.cmd(chat_id, msg, text)
         elif self.setup_state.get(chat_id):
             self.handle_setup_step(chat_id, msg, text)
@@ -223,12 +210,15 @@ class GroceryBot:
         raw_cmd = parts[0].lstrip("/").split("@")[0].lower()
         cmd = ALIASES.get(raw_cmd, raw_cmd)
         arg = " ".join(parts[1:]).strip()
-        if cmd in ("start", "help"):
-            self.send(chat_id, self.help_text())
-        elif cmd == "menu":
-            self.show_menu(chat_id, msg)
+        msg_id = msg.get("message_id")
+        if cmd in ("start", "menu"):
+            if msg_id:
+                self._delete_message(chat_id, msg_id)
+            self.show_menu(chat_id)
+        elif cmd == "help":
+            self.show_help(chat_id)
         elif cmd == "profile":
-            self.send(chat_id, "```\n" + to_yaml(self.profile(chat_id))[:3500] + "\n```")
+            self.show_profile(chat_id)
         elif cmd == "collect":
             self.run_purchase(chat_id, trigger="command")
         elif cmd == "stores":
@@ -249,9 +239,9 @@ class GroceryBot:
             self.cmd_manifest(chat_id, arg)
         elif cmd == "reset":
             self.state.clear_messages(chat_id)
-            self.send(chat_id, "Список продуктов сброшен. Со старой корзиной больше не работаем.")
+            self.show_info(chat_id, "Список продуктов сброшен. Со старой корзиной больше не работаем.")
         elif cmd == "settings":
-            self.send(chat_id, self.settings_text(chat_id))
+            self.show_settings(chat_id)
         elif cmd == "triggers":
             self.cmd_triggers(chat_id, arg)
         elif cmd == "accounts":
@@ -259,57 +249,119 @@ class GroceryBot:
         elif cmd == "accounts_vkusvill_set":
             self.cmd_vkusvill_setup(chat_id)
         else:
-            self.send(chat_id, "Неизвестная команда. /help")
+            self.show_menu(chat_id)
 
-    # ---------- helpers ----------
+    # ---------- helpers & UI ----------
     def send(self, chat_id: int, text: str, **kwargs):
         return self.api.send_message(chat_id, text, **kwargs)
 
+    def _delete_message(self, chat_id: int, message_id):
+        if not message_id:
+            return
+        try:
+            self.api.call_json("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+        except Exception:
+            pass
+
+    def _render(self, chat_id: int, text: str, kb: dict | None = None, edit_message_id: int | None = None):
+        if edit_message_id:
+            payload = {"chat_id": chat_id, "message_id": edit_message_id, "text": text}
+            if kb is not None:
+                payload["reply_markup"] = kb
+            try:
+                res = self.api.call_json("editMessageText", payload)
+                if isinstance(res, dict) and res.get("ok"):
+                    return res
+            except Exception:
+                pass
+        return self.send(chat_id, text, reply_markup=kb) if kb is not None else self.send(chat_id, text)
+
+    @staticmethod
+    def _back_row(target: str = "menu:main") -> list:
+        return [{"text": "Назад", "callback_data": target}]
+
     def menu_keyboard(self, chat_id: int):
-        p = self.profile(chat_id)
         rows = [
-            [{"text": "🛒 Собрать сейчас", "callback_data": "menu:sobiray"}],
-            [{"text": "🏬 Магазины", "callback_data": "menu:magaziny"},
-             {"text": "⚖️ Приоритет магазинов", "callback_data": "menu:prioritet"}],
-            [{"text": "💰 Бюджет", "callback_data": "menu:byudzhet"},
-             {"text": "🎯 Порог A/B", "callback_data": "menu:porog"}],
-            [{"text": "📏 Порог балансировки", "callback_data": "menu:balans"}],
-            [{"text": "⏰ Расписание", "callback_data": "menu:triggery"},
-             {"text": "❓ Вопросы", "callback_data": "menu:voprosy"}],
-            [{"text": "📋 Манифест предпочтений", "callback_data": "menu:manifest"}],
-            [{"text": "📍 Адрес", "callback_data": "menu:adres"},
-             {"text": "👤 Аккаунты", "callback_data": "menu:accounts"}],
-            [{"text": "♻️ Сбросить список", "callback_data": "menu:sbros"},
-             {"text": "📄 Профиль", "callback_data": "menu:profil"}],
-            [{"text": "❔ Справка", "callback_data": "menu:pomoshch"}],
+            [{"text": "Собрать сейчас", "callback_data": "menu:collect"}],
+            [{"text": "Магазины", "callback_data": "menu:stores"},
+             {"text": "Приоритет магазинов", "callback_data": "menu:priority"}],
+            [{"text": "Бюджет", "callback_data": "menu:budget"},
+             {"text": "Порог A/B", "callback_data": "menu:threshold"}],
+            [{"text": "Порог балансировки", "callback_data": "menu:balance"},
+             {"text": "Расписание", "callback_data": "menu:triggers"}],
+            [{"text": "Вопросы", "callback_data": "menu:questions"},
+             {"text": "Манифест", "callback_data": "menu:manifest"}],
+            [{"text": "Адрес", "callback_data": "menu:address"},
+             {"text": "Аккаунты", "callback_data": "menu:accounts"}],
+            [{"text": "Настройки", "callback_data": "menu:settings"},
+             {"text": "Профиль", "callback_data": "menu:profile"}],
+            [{"text": "Сбросить список", "callback_data": "menu:reset"},
+             {"text": "Справка", "callback_data": "menu:help"}],
         ]
         return {"inline_keyboard": rows}
 
-    def show_menu(self, chat_id: int, msg: dict | None = None):
+    def show_menu(self, chat_id: int, edit_message_id: int | None = None):
         p = self.profile(chat_id)
-        text = ("Меню Grocery\n"
-                f"Магазины: {', '.join(p['stores'])}\n"
-                f"Бюджет: {p['budget']} ₽  Порог A/B: {p['switch_threshold']} ₽\n"
-                "Выберите раздел:")
-        return self.send(chat_id, text, reply_markup=self.menu_keyboard(chat_id))
+        text = (
+            "Главное меню\n"
+            f"Магазины: {', '.join(p['stores'])}\n"
+            f"Бюджет: {p['budget']} ₽ | Порог A/B: {p['switch_threshold']} ₽"
+        )
+        return self._render(chat_id, text, self.menu_keyboard(chat_id), edit_message_id)
+
+    def show_info(self, chat_id: int, text: str, edit_message_id: int | None = None, back: str = "menu:main"):
+        kb = {"inline_keyboard": [self._back_row(back)]}
+        return self._render(chat_id, text, kb, edit_message_id)
 
     def help_text(self) -> str:
-        lines = ["Я собираю продукты в ВкусВилле и Ленте по вашим сообщениям.",
-                 "Пишите по одному продукту в сообщении, например: «говядина».",
-                 "Запуск: среда/суббота 14:30 или команда /collect (слово «Собирай»).",
-                 "Меню кнопками: /menu. По-русски тоже можно: /меню, /собирай, /настройки, /магазины, /адрес …",
-                 "", "Команды:"]
-        lines += [f"/{c} — {d}" for c, d in COMMANDS]
-        return "\n".join(lines)
+        return (
+            "Я собираю продукты в выбранных магазинах по вашим сообщениям.\n"
+            "Пишите по одному продукту в сообщении, например: говядина.\n"
+            "Запуск происходит по расписанию или по нажатию кнопки Собрать сейчас (либо по слову Собирай).\n"
+            "Все настройки выполняются кнопками в этом меню — команды вводить не нужно."
+        )
+
+    def show_help(self, chat_id: int, edit_message_id: int | None = None):
+        return self.show_info(chat_id, self.help_text(), edit_message_id)
 
     def settings_text(self, chat_id: int) -> str:
         p = self.profile(chat_id)
-        return (f"Чат {chat_id}\nМагазины: {', '.join(p['stores'])}\n"
-                f"Приоритет: {', '.join(p['store_priority'])}\n"
-                f"Порог A/B: {p['switch_threshold']} ₽; разница для баланс: {p['balance_diff_threshold']} ₽\n"
-                f"Пороги корзин: {p['balance_min_cart']}\n"
-                f"Бюджет: {p['budget']} ₽\nУровень вопросов: {p['question_level']}\n"
-                f"Адрес: {p.get('address') or '—'}")
+        sch = p.get("schedule") or {}
+        return (
+            f"Настройки чата {chat_id}\n"
+            f"Магазины: {', '.join(p['stores'])}\n"
+            f"Приоритет: {', '.join(p['store_priority'])}\n"
+            f"Порог A/B: {p['switch_threshold']} ₽ | Разница для балансировки: {p['balance_diff_threshold']} ₽\n"
+            f"Пороги балансировки: {p['balance_min_cart']}\n"
+            f"Бюджет: {p['budget']} ₽\n"
+            f"Уровень вопросов: {p['question_level']}\n"
+            f"Расписание: {', '.join(sch.get('days') or [])} в {sch.get('time')}\n"
+            f"Адрес: {p.get('address') or 'не задан'}"
+        )
+
+    def show_settings(self, chat_id: int, edit_message_id: int | None = None):
+        return self.show_info(chat_id, self.settings_text(chat_id), edit_message_id)
+
+    def show_profile(self, chat_id: int, edit_message_id: int | None = None):
+        p = dict(self.profile(chat_id))
+        if p.get("oauth"):
+            oa = dict(p["oauth"])
+            if oa.get("client_secret"):
+                oa["client_secret"] = "***"
+            if oa.get("tokens"):
+                oa["tokens"] = {"authorized": True}
+            p["oauth"] = oa
+        return self.show_info(chat_id, "Профиль чата:\n" + to_yaml(p)[:3500], edit_message_id)
+
+    # ---------- submenus ----------
+    def show_stores(self, chat_id: int, edit_message_id: int | None = None):
+        p = self.profile(chat_id)
+        rows = [
+            [{"text": f"{'[x]' if s in p['stores'] else '[ ]'} {self.providers[s].name}", "callback_data": f"store:{s}"}]
+            for s in self.providers
+        ]
+        rows.append(self._back_row())
+        return self._render(chat_id, "Выберите магазины для закупки:", {"inline_keyboard": rows}, edit_message_id)
 
     def cmd_stores(self, chat_id: int, arg: str):
         p = self.profile(chat_id)
@@ -318,24 +370,117 @@ class GroceryBot:
             if stores:
                 p["stores"] = stores
                 self.save_profile(chat_id, p)
-                self.send(chat_id, f"Магазины: {', '.join(stores)}")
+                self.show_stores(chat_id)
                 return
-            self.send(chat_id, "Нет таких магазинов. Доступны: " + ", ".join(self.providers))
-            return
-        kb = {"inline_keyboard": [[{"text": f"{'✅' if s in p['stores'] else '⬜'} {self.providers[s].name}", "callback_data": f"store:{s}"}] for s in self.providers]}
-        self.send(chat_id, "Выберите магазины:", reply_markup=kb)
+        self.show_stores(chat_id)
 
+    def show_priority(self, chat_id: int, edit_message_id: int | None = None):
+        p = self.profile(chat_id)
+        cur = ", ".join(self.providers[s].name if s in self.providers else s for s in p["store_priority"])
+        rows = []
+        sids = list(self.providers.keys())
+        if len(sids) >= 2:
+            rows.append([{"text": f"Сначала {self.providers[sids[0]].name}", "callback_data": f"prio:{sids[0]}"}])
+            rows.append([{"text": f"Сначала {self.providers[sids[1]].name}", "callback_data": f"prio:{sids[1]}"}])
+        rows.append(self._back_row())
+        return self._render(chat_id, f"Текущий приоритет: {cur}\nВыберите основной магазин:", {"inline_keyboard": rows}, edit_message_id)
+
+    def show_budget(self, chat_id: int, edit_message_id: int | None = None):
+        p = self.profile(chat_id)
+        rows = [
+            [{"text": "3000 ₽", "callback_data": "num:budget:3000"},
+             {"text": "5000 ₽", "callback_data": "num:budget:5000"},
+             {"text": "10000 ₽", "callback_data": "num:budget:10000"}],
+            [{"text": "Ввести своё значение", "callback_data": "ask:budget"}],
+            self._back_row(),
+        ]
+        return self._render(chat_id, f"Бюджет на закупку: {p['budget']} ₽", {"inline_keyboard": rows}, edit_message_id)
+
+    def show_threshold(self, chat_id: int, edit_message_id: int | None = None):
+        p = self.profile(chat_id)
+        rows = [
+            [{"text": "2000 ₽", "callback_data": "num:switch_threshold:2000"},
+             {"text": "3000 ₽", "callback_data": "num:switch_threshold:3000"},
+             {"text": "5000 ₽", "callback_data": "num:switch_threshold:5000"}],
+            [{"text": "Ввести своё значение", "callback_data": "ask:threshold"}],
+            self._back_row(),
+        ]
+        return self._render(chat_id, f"Порог переключения режима A/B: {p['switch_threshold']} ₽", {"inline_keyboard": rows}, edit_message_id)
+
+    def show_balance(self, chat_id: int, edit_message_id: int | None = None):
+        p = self.profile(chat_id)
+        bm = p["balance_min_cart"]
+        lines = ["Минимальная стоимость корзины в режиме балансировки:"]
+        rows = []
+        for sid, prov in self.providers.items():
+            lines.append(f"- {prov.name}: {bm.get(sid, 1200)} ₽")
+            rows.append([{"text": f"Изменить для {prov.name}", "callback_data": f"ask:balance:{sid}"}])
+        rows.append(self._back_row())
+        return self._render(chat_id, "\n".join(lines), {"inline_keyboard": rows}, edit_message_id)
+
+    def show_triggers(self, chat_id: int, edit_message_id: int | None = None):
+        p = self.profile(chat_id)
+        sch = p.get("schedule") or {}
+        hours = (p.get("loved_product_preflight") or {}).get("hours_before", 24)
+        text = (
+            f"Расписание автосборки: {', '.join(sch.get('days') or [])} в {sch.get('time')}\n"
+            f"Предполёт (Любимый продукт): за {hours} ч"
+        )
+        rows = [
+            [{"text": "Ср и Сб 14:30", "callback_data": "sched:wed,sat:14:30"},
+             {"text": "Пн и Чт 18:00", "callback_data": "sched:mon,thu:18:00"}],
+            [{"text": "Ввести своё расписание", "callback_data": "ask:schedule"}],
+            self._back_row(),
+        ]
+        return self._render(chat_id, text, {"inline_keyboard": rows}, edit_message_id)
+
+    def show_questions(self, chat_id: int, edit_message_id: int | None = None):
+        p = self.profile(chat_id)
+        cur = p.get("question_level", "all")
+        opts = [("all", "Все вопросы"), ("important", "Только важные"), ("critical", "Только критичные")]
+        rows = [
+            [{"text": f"{'[x] ' if k == cur else ''}{label}", "callback_data": f"qlevel:{k}"}]
+            for k, label in opts
+        ]
+        rows.append(self._back_row())
+        return self._render(chat_id, f"Уровень уточняющих вопросов: {cur}", {"inline_keyboard": rows}, edit_message_id)
+
+    def show_manifest(self, chat_id: int, edit_message_id: int | None = None):
+        p = self.profile(chat_id)
+        items = p.get("manifest") or []
+        if not items:
+            text = "Манифест предпочтений пуст."
+        else:
+            text = "Манифест предпочтений:\n" + "\n".join(f"- {m['level']}: {m['item']}" for m in items[-20:])
+        rows = [
+            [{"text": "Добавить в приоритет", "callback_data": "ask:manifest_boost"},
+             {"text": "Запретить продукт", "callback_data": "ask:manifest_forbid"}],
+            [{"text": "Очистить манифест", "callback_data": "man:reset"}],
+            self._back_row(),
+        ]
+        return self._render(chat_id, text, {"inline_keyboard": rows}, edit_message_id)
+
+    def show_address(self, chat_id: int, edit_message_id: int | None = None):
+        p = self.profile(chat_id)
+        cur = p.get("address") or "не задан"
+        rows = [
+            [{"text": "Ввести адрес", "callback_data": "ask:address"}],
+            self._back_row(),
+        ]
+        return self._render(chat_id, f"Адрес доставки: {cur}", {"inline_keyboard": rows}, edit_message_id)
+
+    # ---------- callbacks ----------
     def handle_callback(self, cq: dict):
         data = cq.get("data", "")
         chat_id = cq["message"]["chat"]["id"]
+        mid = cq["message"]["message_id"]
         if data.startswith("acc:"):
             action = data.split(":", 1)[1]
             self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
-            mid = cq["message"]["message_id"]
             if action == "vk_keys":
-                self.cmd_vkusvill_setup(chat_id)
+                self.cmd_vkusvill_setup(chat_id, back_message_id=mid)
             elif action == "vk_login":
-                self._vk_start_login(chat_id)
+                self._vk_start_login(chat_id, edit_message_id=mid)
             elif action == "vk_logout":
                 p = self.profile(chat_id)
                 oa = p.get("oauth") or {}
@@ -344,48 +489,101 @@ class GroceryBot:
                 self.save_profile(chat_id, p)
                 self.show_accounts(chat_id, mid)
             elif action == "vk_help":
-                self.send(chat_id, self.accounts_help_text())
+                self.show_info(chat_id, self.accounts_help_text(), edit_message_id=mid, back="menu:accounts")
             elif action == "refresh":
                 self.show_accounts(chat_id, mid)
             return
         if data.startswith("menu:"):
             action = data.split(":", 1)[1]
             self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
-            if action == "sobiray":
+            if action in ("main", "back"):
+                self._cleanup_setup(chat_id)
+                self.show_menu(chat_id, edit_message_id=mid)
+            elif action in ("collect", "sobiray"):
+                self._delete_message(chat_id, mid)
                 self.run_purchase(chat_id, trigger="command")
-            elif action == "magaziny":
-                self.cmd_stores(chat_id, "")
-            elif action == "prioritet":
-                self.cmd_priority(chat_id, "")
-            elif action == "byudzhet":
-                self.send(chat_id, f"Бюджет: {self.profile(chat_id)['budget']} ₽. Изменить: /byudzhet 7000")
-            elif action == "porog":
-                self.send(chat_id, f"Порог A/B: {self.profile(chat_id)['switch_threshold']} ₽. Изменить: /porog 3500")
-            elif action == "balans":
-                self.cmd_balance(chat_id, "")
-            elif action == "triggery":
-                self.cmd_triggers(chat_id, "show")
-            elif action == "voprosy":
-                self.send(chat_id, f"Уровень вопросов: {self.profile(chat_id)['question_level']}. "
-                                   "Изменить: /voprosy all | important | critical")
+            elif action in ("stores", "magaziny"):
+                self.show_stores(chat_id, mid)
+            elif action in ("priority", "prioritet"):
+                self.show_priority(chat_id, mid)
+            elif action in ("budget", "byudzhet"):
+                self.show_budget(chat_id, mid)
+            elif action in ("threshold", "porog"):
+                self.show_threshold(chat_id, mid)
+            elif action in ("balance", "balans"):
+                self.show_balance(chat_id, mid)
+            elif action in ("triggers", "triggery"):
+                self.show_triggers(chat_id, mid)
+            elif action in ("questions", "voprosy"):
+                self.show_questions(chat_id, mid)
             elif action == "manifest":
-                self.cmd_manifest(chat_id, "")
-            elif action == "adres":
-                self.send(chat_id, f"Адрес: {self.profile(chat_id).get('address') or '—'}. Изменить: /adres Москва, ул. …")
+                self.show_manifest(chat_id, mid)
+            elif action in ("address", "adres"):
+                self.show_address(chat_id, mid)
             elif action == "accounts":
-                self.cmd_accounts(chat_id, "")
-            elif action == "sbros":
+                self.show_accounts(chat_id, mid)
+            elif action == "settings":
+                self.show_settings(chat_id, mid)
+            elif action in ("reset", "sbros"):
                 self.state.clear_messages(chat_id)
-                self.send(chat_id, "Список продуктов сброшен. Со старой корзиной больше не работаем.")
-            elif action == "profil":
-                self.send(chat_id, "```\n" + to_yaml(self.profile(chat_id))[:3500] + "\n```")
-            elif action == "pomoshch":
-                self.send(chat_id, self.help_text())
+                self.show_info(chat_id, "Список продуктов сброшен. Со старой корзиной больше не работаем.", edit_message_id=mid)
+            elif action in ("profile", "profil"):
+                self.show_profile(chat_id, mid)
+            elif action in ("help", "pomoshch"):
+                self.show_help(chat_id, mid)
+            return
+        if data.startswith("prio:"):
+            first = data.split(":", 1)[1]
+            p = self.profile(chat_id)
+            rest = [s for s in self.providers if s != first]
+            p["store_priority"] = [first] + rest
+            self.save_profile(chat_id, p)
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            self.show_priority(chat_id, mid)
+            return
+        if data.startswith("num:"):
+            _, key, val_s = data.split(":", 2)
+            p = self.profile(chat_id)
+            p[key] = float(val_s)
+            self.save_profile(chat_id, p)
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            if key == "budget":
+                self.show_budget(chat_id, mid)
+            else:
+                self.show_threshold(chat_id, mid)
+            return
+        if data.startswith("sched:"):
+            _, days_s, hm = data.split(":", 2)
+            p = self.profile(chat_id)
+            p["schedule"] = {"days": days_s.split(","), "time": hm}
+            self.save_profile(chat_id, p)
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            self.show_triggers(chat_id, mid)
+            return
+        if data.startswith("qlevel:"):
+            lvl = data.split(":", 1)[1]
+            p = self.profile(chat_id)
+            p["question_level"] = lvl
+            self.save_profile(chat_id, p)
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            self.show_questions(chat_id, mid)
+            return
+        if data == "man:reset":
+            p = self.profile(chat_id)
+            p["manifest"] = []
+            self.save_profile(chat_id, p)
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            self.show_manifest(chat_id, mid)
+            return
+        if data.startswith("ask:"):
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            self._start_input_prompt(chat_id, data.split(":", 1)[1], menu_message_id=mid)
             return
         if data.startswith("choose:"):
             sid = data.split(":", 1)[1]
             pend = self.pending.pop(chat_id, None)
             self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            self._delete_message(chat_id, mid)
             if pend and sid in pend["picks"]:
                 try:
                     cart = self.providers[sid].create_cart(pend["picks"][sid])
@@ -402,6 +600,7 @@ class GroceryBot:
             _, action, bad = data.split(":", 2)
             self.pending.pop(chat_id, None)
             self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            self._delete_message(chat_id, mid)
             if action == "wait":
                 self.send(chat_id, "Хорошо, повторю запуск через 1 час.")
                 self.schedule_retry(chat_id, 3600)
@@ -421,53 +620,74 @@ class GroceryBot:
                 p["stores"].append(s)
             p["store_priority"] = list(p["stores"])
             self.save_profile(chat_id, p)
-            kb = {"inline_keyboard": [[{"text": f"{'✅' if s in p['stores'] else '⬜'} {self.providers[s].name}", "callback_data": f"store:{s}"}] for s in self.providers]}
             self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
-            try:
-                self.api.call_json("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": cq["message"]["message_id"], "reply_markup": kb})
-            except Exception:
-                pass
+            self.show_stores(chat_id, mid)
+
+    # ---------- interactive text prompts (no "/" commands) ----------
+    def _cleanup_setup(self, chat_id: int):
+        st = self.setup_state.pop(chat_id, None) or {}
+        for k in ("msg1", "msg2", "prompt_msg"):
+            if st.get(k):
+                self._delete_message(chat_id, st[k])
+
+    def _start_input_prompt(self, chat_id: int, kind: str, menu_message_id: int | None = None):
+        self._cleanup_setup(chat_id)
+        prompts = {
+            "address": ("Пришлите адрес доставки отдельным сообщением (например: Москва, ул. Ленина, 1).", "menu:address"),
+            "budget": ("Пришлите сумму бюджета в рублях отдельным сообщением (например: 6000).", "menu:budget"),
+            "threshold": ("Пришлите порог переключения A/B в рублях отдельным сообщением (например: 3500).", "menu:threshold"),
+            "schedule": ("Пришлите дни и время отдельным сообщением (например: wed,sat 15:00).", "menu:triggers"),
+            "manifest_boost": ("Напишите название продукта или бренда для повышенного приоритета отдельным сообщением.", "menu:manifest"),
+            "manifest_forbid": ("Напишите название продукта или бренда, который не нужно брать, отдельным сообщением.", "menu:manifest"),
+        }
+        if kind.startswith("balance:"):
+            sid = kind.split(":", 1)[1]
+            name = self.providers[sid].name if sid in self.providers else sid
+            text = f"Пришлите минимальную стоимость корзины для {name} в рублях отдельным сообщением (например: 1500)."
+            back = "menu:balance"
+        else:
+            text, back = prompts.get(kind, ("Пришлите значение отдельным сообщением.", "menu:main"))
+        kb = {"inline_keyboard": [[{"text": "Отмена", "callback_data": back}]]}
+        res = self._render(chat_id, text, kb, edit_message_id=None)
+        pmid = (res or {}).get("result", {}).get("message_id")
+        self.setup_state[chat_id] = {"step": f"input:{kind}", "prompt_msg": pmid, "menu_msg": menu_message_id}
 
     def cmd_address(self, chat_id: int, arg: str):
         p = self.profile(chat_id)
         if arg:
             p["address"] = arg
             self.save_profile(chat_id, p)
-            self.send(chat_id, "Адрес сохранён.")
-        else:
-            self.send(chat_id, "Напишите: /address Москва, ул. ..., д. ...")
+        self.show_address(chat_id)
 
     def cmd_set_number(self, chat_id: int, key: str, arg: str, label: str):
         p = self.profile(chat_id)
-        try:
-            val = float(arg.replace(",", "."))
-            p[key] = val
-            self.save_profile(chat_id, p)
-            self.send(chat_id, f"{label}: {val:g}")
-        except ValueError:
-            self.send(chat_id, f"Текущее значение {label}: {p[key]}. Напишите число, например: /{ 'budget' if key=='budget' else 'threshold'} 3000")
+        if arg:
+            try:
+                p[key] = float(arg.replace(",", "."))
+                self.save_profile(chat_id, p)
+            except ValueError:
+                pass
+        if key == "budget":
+            self.show_budget(chat_id)
+        else:
+            self.show_threshold(chat_id)
 
     def cmd_balance(self, chat_id: int, arg: str):
         p = self.profile(chat_id)
-        if not arg:
-            self.send(chat_id, "Пороги: " + ", ".join(f"{k}: {v} ₽" for k, v in p["balance_min_cart"].items()) +
-                       "\nИзменить: /balance vkusvill 1200 lenta 1200")
-            return
-        toks = arg.replace(",", " ").split()
-        changed = []
-        i = 0
-        while i + 1 < len(toks) + 1:
-            if i + 1 < len(toks) and toks[i] in self.providers:
-                try:
-                    p["balance_min_cart"][toks[i]] = float(toks[i + 1])
-                    changed.append(toks[i])
-                except ValueError:
-                    pass
-                i += 2
-            else:
-                i += 1
-        self.save_profile(chat_id, p)
-        self.send(chat_id, "Пороги: " + ", ".join(f"{k}: {v} ₽" for k, v in p["balance_min_cart"].items()))
+        if arg:
+            toks = arg.replace(",", " ").split()
+            i = 0
+            while i + 1 < len(toks):
+                if toks[i] in self.providers:
+                    try:
+                        p["balance_min_cart"][toks[i]] = float(toks[i + 1])
+                    except ValueError:
+                        pass
+                    i += 2
+                else:
+                    i += 1
+            self.save_profile(chat_id, p)
+        self.show_balance(chat_id)
 
     def cmd_priority(self, chat_id: int, arg: str):
         p = self.profile(chat_id)
@@ -476,7 +696,7 @@ class GroceryBot:
             if order:
                 p["store_priority"] = order
                 self.save_profile(chat_id, p)
-        self.send(chat_id, "Приоритет: " + ", ".join(p["store_priority"]))
+        self.show_priority(chat_id)
 
     def cmd_questions(self, chat_id: int, arg: str):
         p = self.profile(chat_id)
@@ -484,128 +704,41 @@ class GroceryBot:
         if arg in ("all", "important", "critical"):
             p["question_level"] = arg
             self.save_profile(chat_id, p)
-        self.send(chat_id, f"Уровень вопросов: {p['question_level']} (all/important/critical)")
+        self.show_questions(chat_id)
 
     def cmd_accounts(self, chat_id: int, arg: str):
-        p = self.profile(chat_id)
-        acc = p.setdefault("accounts", {})
         parts = (arg or "").strip().lower().split()
-
         if parts and parts[0] in ("help", "помощь", "справка", "?"):
-            self.send(chat_id, self.accounts_help_text())
+            self.show_info(chat_id, self.accounts_help_text(), back="menu:accounts")
             return
-
         if parts and parts[0] in ("set", "задать", "секрет", "secrets"):
-            toks0 = (arg or "").strip().split(None, 2)   # ["set", "<store>", "<rest>"]
+            toks0 = (arg or "").strip().split(None, 2)
             key = toks0[1].lower() if len(toks0) > 1 else ""
             val = toks0[2].strip() if len(toks0) > 2 else ""
             if key in ("vkusvill", "вкусвилл", "вв", "vv"):
                 toks = val.split()
-                if len(toks) < 2:
-                    self.send(chat_id, "Напишите: /accounts set vkusvill <client_id> <client_secret> [redirect_uri]")
-                    return
-                cid, csec = toks[0], toks[1]
-                redir = toks[2] if len(toks) > 2 else "http://157.228.141.19:8080/callback"
-                scope = " ".join(toks[3:]) if len(toks) > 3 else ""
-                self.oauth.set_client(chat_id, cid, csec, redir, scope)
-                self.send(chat_id, "Секреты ВкусВилл сохранены в профиле чата (закреплённый файл в Telegram).\n"
-                                   "Теперь: /accounts connect vkusvill")
-                return
-            self.send(chat_id, "Укажите магазин: /accounts set vkusvill <client_id> <client_secret> [redirect_uri]")
+                if len(toks) >= 2:
+                    cid, csec = toks[0], toks[1]
+                    redir = toks[2] if len(toks) > 2 else "http://157.228.141.19:8080/callback"
+                    scope = " ".join(toks[3:]) if len(toks) > 3 else ""
+                    self.oauth.set_client(chat_id, cid, csec, redir, scope)
+            self.show_accounts(chat_id)
             return
-
         if parts and parts[0] in ("code", "код"):
             raw = (arg or "").strip()
             raw = raw.split(None, 1)[1] if " " in raw else ""
             res = self._oauth_accept_code(chat_id, raw)
-            self.send(chat_id, res)
+            self.show_info(chat_id, res, back="menu:accounts")
             return
-
         if parts and parts[0] in ("connect", "подключить"):
             store = parts[1] if len(parts) > 1 else ""
-            if store in ("vkusvill", "вкусвилл", "вв", "vv"):
-                if self.oauth.chat_config(chat_id).configured:
-                    try:
-                        started = self.oauth.start_auth(chat_id)
-                        self.send(
-                            chat_id,
-                            "ВкусВилл — вход по OAuth:\n"
-                            "1. Откройте ссылку и войдите в аккаунт ВкусВилл (подтвердите доступ).\n"
-                            "2. После входа откроется страница «Готово» — вернитесь в чат.\n\n"
-                            f"{started['url']}\n\n"
-                            "Ссылка действует несколько минут и только для этого чата. "
-                            "Если открыть её не в том аккаунте — просто повторите /accounts connect vkusvill.",
-                        )
-                    except Exception as e:
-                        self.send(chat_id, f"Не удалось начать OAuth-вход: {e}")
-                    return
-                if acc.get("vkusvill"):
-                    self.send(chat_id, "ВкусВилл: аккаунт уже отмечен как подключённый. Статус: /accounts")
-                else:
-                    self.show_accounts(chat_id)
-                return
+            if store in ("vkusvill", "вкусвилл", "вв", "vv") and self.oauth.chat_config(chat_id).configured:
+                self._vk_start_login(chat_id)
                 return
             if store in ("lenta", "лента"):
-                self.send(
-                    chat_id,
-                    "Лента — авторизация не требуется.\n"
-                    "Поиск товаров, цены, рейтинг, остатки и создание ссылки на корзину работают анонимно.\n"
-                    "Токен mct_... нужен только для чтения профиля пользователя (для закупки он не обязателен).\n\n"
-                    "Подробная справка: /accounts help",
-                )
+                self.show_info(chat_id, "Лента работает анонимно — авторизация не требуется.", back="menu:accounts")
                 return
-            self.send(
-                chat_id,
-                "Укажите магазин:\n"
-                "• /accounts connect vkusvill — подключение ВкусВилла\n"
-                "• /accounts set vkusvill <client_id> <client_secret> — сохранить OAuth-секреты в этот чат\n"
-                "• /accounts connect lenta — статус авторизации Ленты\n"
-                "• /accounts help — подробная справка",
-            )
-            return
-
-        if parts and parts[0] not in ("status", "статус"):
-            self.send(
-                chat_id,
-                "Неизвестная подкоманда. Доступно:\n"
-                "• /accounts — статус аккаунтов\n"
-                "• /accounts help — как пройти авторизацию\n"
-                "• /accounts set vkusvill <client_id> <client_secret> — сохранить секреты в чат\n"
-                "• /accounts connect vkusvill — подключение ВкусВилла\n"
-                "• /accounts connect lenta — информация по Ленте",
-            )
-            return
-
         self.show_accounts(chat_id)
-        return
-
-        oa = p.get("oauth") or {}
-        sec_line = ("секреты (client_id/secret): сохранены в этом чате и в Telegram"
-                    if oa.get("client_id") and oa.get("client_secret") else
-                    "секреты (client_id/secret): не заданы — /accounts set vkusvill <client_id> <client_secret>")
-        lines = ["Статус аккаунтов магазинов:", f"• ВкусВилл: {sec_line}"]
-        for sid, prov in self.providers.items():
-            status = prov.check_auth() if hasattr(prov, "check_auth") else {"authorized": False}
-            if sid == "vkusvill":
-                status = {"authorized": self.oauth.is_authorized(chat_id)}
-            has = bool(acc.get(sid))
-            if sid == "lenta" and status.get("anonymous"):
-                lines.append(f"• {prov.name}: авторизация не нужна (работает анонимно)")
-            else:
-                lines.append(
-                    f"• {prov.name}: аккаунт {'есть' if has else 'не подключён'}, "
-                    f"авторизация {'да' if status.get('authorized') else 'нет'}"
-                )
-        lines += [
-            "",
-            "Команды:",
-            "• /accounts help — пошаговая инструкция по авторизации",
-            "• /accounts set vkusvill <client_id> <client_secret> — сохранить секреты в этот чат",
-            "• /accounts_vkusvill_set — пошагово ввести client_id и client_secret",
-            "• /accounts connect vkusvill — как подключить ВкусВилл",
-            "• /accounts connect lenta — нужна ли авторизация в Ленте",
-        ]
-        self.send(chat_id, "\n".join(lines))
 
     def accounts_keyboard(self, chat_id: int):
         p = self.profile(chat_id)
@@ -614,14 +747,15 @@ class GroceryBot:
         authorized = self.oauth.is_authorized(chat_id)
         rows = []
         if not has_keys:
-            rows.append([{"text": "🔑 Ввести ключи ВкусВитл", "callback_data": "acc:vk_keys"}])
-        if authorized:
-            rows.append([{"text": "♻️ Отключить ВкусВилл", "callback_data": "acc:vk_logout"}])
-        elif has_keys:
-            rows.append([{"text": "🔗 Войти в ВкусВилл", "callback_data": "acc:vk_login"}])
-            rows.append([{"text": "🔑 Заменить ключи", "callback_data": "acc:vk_keys"}])
-        rows.append([{"text": "❓ Как это сделать", "callback_data": "acc:vk_help"}])
-        rows.append([{"text": "🔄 Обновить", "callback_data": "acc:refresh"}])
+            rows.append([{"text": "Ввести ключи ВкусВилл", "callback_data": "acc:vk_keys"}])
+        elif authorized:
+            rows.append([{"text": "Отключить ВкусВилл", "callback_data": "acc:vk_logout"}])
+        else:
+            rows.append([{"text": "Войти в ВкусВилл", "callback_data": "acc:vk_login"}])
+            rows.append([{"text": "Заменить ключи", "callback_data": "acc:vk_keys"}])
+        rows.append([{"text": "Как подключить", "callback_data": "acc:vk_help"},
+                     {"text": "Обновить", "callback_data": "acc:refresh"}])
+        rows.append(self._back_row())
         return {"inline_keyboard": rows}
 
     def accounts_status_text(self, chat_id: int) -> str:
@@ -637,73 +771,129 @@ class GroceryBot:
         return "\n".join(lines)
 
     def show_accounts(self, chat_id: int, edit_message_id: int | None = None):
-        text = self.accounts_status_text(chat_id)
-        kb = self.accounts_keyboard(chat_id)
-        if edit_message_id:
-            try:
-                self.api.call_json("editMessageText", {"chat_id": chat_id, "message_id": edit_message_id,
-                                                       "text": text, "reply_markup": kb})
-                return
-            except Exception:
-                pass
-        self.send(chat_id, text, reply_markup=kb)
+        return self._render(chat_id, self.accounts_status_text(chat_id),
+                            self.accounts_keyboard(chat_id), edit_message_id)
 
-    def _delete_message(self, chat_id: int, message_id):
-        try:
-            self.api.call_json("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
-        except Exception:
-            pass
-
-    def _vk_start_login(self, chat_id: int):
+    def _vk_start_login(self, chat_id: int, edit_message_id: int | None = None):
         try:
             started = self.oauth.start_auth(chat_id)
         except Exception as e:
-            self.send(chat_id, f"Не удалось начать вход: {e}")
+            self.show_info(chat_id, f"Не удалось начать вход: {e}", edit_message_id=edit_message_id, back="menu:accounts")
             return
-        kb = {"inline_keyboard": [[{"text": "🔗 Войти во ВкусВилл", "url": started["url"]}]]}
-        self.send(chat_id, "Нажмите кнопку и войдите в аккаунт ВкусВилл. После входа откроется "
-                           "страница «Готово» — вернитесь в чат и нажмите «Обновить».", reply_markup=kb)
-
-    def cmd_vkusvill_setup(self, chat_id: int):
-        """Start the step-by-step OAuth credentials dialog (client_id, then secret)."""
-        self.setup_state[chat_id] = {"step": "client_id"}
-        self.send(
+        kb = {"inline_keyboard": [
+            [{"text": "Войти во ВкусВилл", "url": started["url"]}],
+            [{"text": "Обновить статус", "callback_data": "acc:refresh"}],
+            self._back_row("menu:accounts"),
+        ]}
+        self._render(
             chat_id,
-            "Шаг 1 из 2. Пришлите client_id одним сообщением.\n\n"
-            "Где взять: зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/ "
-            "(Redirect URI: http://157.228.141.19:8080/callback) — client_id и client_secret "
-            "придут на почту, которую вы указывали при регистрации.",
+            "Нажмите кнопку и войдите в аккаунт ВкусВилл. После входа вернитесь в чат и нажмите «Обновить статус».",
+            kb, edit_message_id=edit_message_id,
         )
+
+    def cmd_vkusvill_setup(self, chat_id: int, back_message_id: int | None = None):
+        """Start the step-by-step OAuth credentials dialog (client_id, then secret)."""
+        self._cleanup_setup(chat_id)
+        kb = {"inline_keyboard": [[{"text": "Отмена", "callback_data": "menu:accounts"}]]}
+        res = self._render(
+            chat_id,
+            "Шаг 1 из 2. Пришлите client_id отдельным сообщением.\n\n"
+            "Где взять: зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/ "
+            "(Redirect URI: http://157.228.141.19:8080/callback). "
+            "client_id и client_secret придут на почту, которую вы указывали при регистрации.",
+            kb,
+        )
+        mid = (res or {}).get("result", {}).get("message_id")
+        self.setup_state[chat_id] = {"step": "client_id", "msg1": mid, "menu_msg": back_message_id}
 
     def handle_setup_step(self, chat_id: int, msg: dict, text: str):
         st = self.setup_state.get(chat_id) or {}
         step = st.get("step")
         value = (text or "").strip()
+        user_mid = msg.get("message_id")
+
         if step == "client_id":
+            self._delete_message(chat_id, st.get("msg1"))
+            self._delete_message(chat_id, user_mid)
             st["client_id"] = value
             st["step"] = "secret"
-            self.setup_state[chat_id] = st
-            self.send(
+            kb = {"inline_keyboard": [[{"text": "Отмена", "callback_data": "menu:accounts"}]]}
+            res = self._render(
                 chat_id,
-                "Шаг 2 из 2. Теперь пришлите client_secret отдельным сообщением.\n"
-                "(Он тоже в письме от ВкусВилла.)",
+                "Шаг 2 из 2. Пришлите client_secret отдельным сообщением.\n"
+                "Он находится в том же письме от ВкусВилла.",
+                kb,
             )
+            st["msg2"] = (res or {}).get("result", {}).get("message_id")
+            self.setup_state[chat_id] = st
             return
+
         if step == "secret":
             cid = st.get("client_id", "")
             csec = value
-            # remove the user's secret message to keep the chat cleaner
-            self._delete_message(chat_id, msg.get("message_id"))
+            self._delete_message(chat_id, user_mid)
+            self._delete_message(chat_id, st.get("msg2"))
+            menu_mid = st.get("menu_msg")
             res = self.oauth.verify_client(cid, csec)
             self.setup_state.pop(chat_id, None)
             if res.get("ok"):
                 self.oauth.set_client(chat_id, cid, csec)
-                self.send(chat_id, "Креды подошли — сохранил их в профиле этого чата (в Telegram).\n"
-                                   "Теперь: /accounts connect vkusvill")
+                self.show_accounts(chat_id, edit_message_id=menu_mid)
             else:
-                self.send(chat_id, f"Креды не подошли ({res.get('error')}). Проверьте client_id и client_secret "
-                                   "и повторите: /accounts_vkusvill_set")
+                kb = {"inline_keyboard": [
+                    [{"text": "Повторить ввод ключей", "callback_data": "acc:vk_keys"}],
+                    self._back_row("menu:accounts"),
+                ]}
+                self._render(chat_id, f"Ключи не подошли ({res.get('error')}). Проверьте client_id и client_secret.", kb)
             return
+
+        if step and step.startswith("input:"):
+            kind = step.split(":", 1)[1]
+            self._delete_message(chat_id, user_mid)
+            self._delete_message(chat_id, st.get("prompt_msg"))
+            menu_mid = st.get("menu_msg")
+            self.setup_state.pop(chat_id, None)
+            p = self.profile(chat_id)
+            if kind == "address":
+                p["address"] = value
+                self.save_profile(chat_id, p)
+                self.show_address(chat_id, edit_message_id=menu_mid)
+            elif kind == "budget":
+                try:
+                    p["budget"] = float(value.replace(",", "."))
+                    self.save_profile(chat_id, p)
+                except ValueError:
+                    pass
+                self.show_budget(chat_id, edit_message_id=menu_mid)
+            elif kind == "threshold":
+                try:
+                    p["switch_threshold"] = float(value.replace(",", "."))
+                    self.save_profile(chat_id, p)
+                except ValueError:
+                    pass
+                self.show_threshold(chat_id, edit_message_id=menu_mid)
+            elif kind.startswith("balance:"):
+                sid = kind.split(":", 1)[1]
+                try:
+                    p["balance_min_cart"][sid] = float(value.replace(",", "."))
+                    self.save_profile(chat_id, p)
+                except ValueError:
+                    pass
+                self.show_balance(chat_id, edit_message_id=menu_mid)
+            elif kind == "schedule":
+                self.cmd_triggers(chat_id, value)
+                if menu_mid:
+                    self.show_triggers(chat_id, edit_message_id=menu_mid)
+            elif kind == "manifest_boost":
+                p["manifest"].append({"item": value, "level": "boosted"})
+                self.save_profile(chat_id, p)
+                self.show_manifest(chat_id, edit_message_id=menu_mid)
+            elif kind == "manifest_forbid":
+                p["manifest"].append({"item": value, "level": "forbidden"})
+                self.save_profile(chat_id, p)
+                self.show_manifest(chat_id, edit_message_id=menu_mid)
+            return
+
         self.setup_state.pop(chat_id, None)
 
     def _set_oauth_state(self, chat_id: int, state: dict):
@@ -717,8 +907,7 @@ class GroceryBot:
         import urllib.parse as up
         raw = (raw or "").strip()
         if not raw:
-            return ("Пришлите ссылку целиком после входа: /accounts code <полный URL из адресной строки> "
-                    "или /accounts code <code> <state>")
+            return "Пришлите ссылку из адресной строки после входа во ВкусВилл."
         if raw.startswith("http"):
             q = {k: v[0] for k, v in up.parse_qs(up.urlparse(raw).query).items()}
             code, state = q.get("code", ""), q.get("state", "")
@@ -728,8 +917,9 @@ class GroceryBot:
             state = toks[1] if len(toks) > 1 else ""
         res = self.oauth.handle_callback({"code": code, "state": state})
         if res.get("ok"):
-            return "Аккаунт ВкусВилл подключён. Проверить: /accounts"
-        return f"Не удалось завершить вход: {res.get('error')}. Попробуйте /accounts connect vkusvill заново."
+            self._delete_message(chat_id, self.setup_state.get(chat_id, {}).get("prompt_msg"))
+            return "Аккаунт ВкусВилл подключён."
+        return f"Не удалось завершить вход ({res.get('error')}). Откройте меню Аккаунты и попробуйте войти снова."
 
     def accounts_help_text(self) -> str:
         return (
@@ -737,43 +927,36 @@ class GroceryBot:
             "1. Зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/ — "
             "в поле Redirect URI впишите http://157.228.141.19:8080/callback.\n"
             "   client_id и client_secret придут на почту, указанную при регистрации.\n"
-            "2. В /accounts нажмите «🔑 Ввести ключи ВкусВилл» и пришлите по очереди client_id, потом secret. "
-            "Бот проверит их и сохранит в этот чат (в Telegram).\n"
-            "3. Нажмите «🔗 Войти в ВкусВилл» и войдите в аккаунт.\n\n"
+            "2. Нажмите «Ввести ключи ВкусВилл» и пришлите отдельными сообщениями client_id, затем client_secret.\n"
+            "3. Нажмите «Войти в ВкусВилл» и подтвердите вход.\n\n"
             "Лента работает анонимно — авторизация не нужна.\n"
             "Без входа во ВкусВилл доступны поиск и корзина; вход добавляет наличие по адресу и скидки."
         )
 
     def cmd_triggers(self, chat_id: int, arg: str):
-        """Configure schedule: /triggers wed,sat 15:00  |  /triggers show"""
         p = self.profile(chat_id)
+        if arg and arg.strip().lower() != "show":
+            toks = arg.split()
+            days = None
+            tm = None
+            for t in toks:
+                low = t.lower()
+                if "," in low or low in ("wed", "sat", "mon", "tue", "thu", "fri", "sun"):
+                    days = [d.strip()[:3] for d in low.replace(";", ",").split(",") if d.strip()]
+                elif ":" in low:
+                    try:
+                        hh, mm = low.split(":")[:2]
+                        if 0 <= int(hh) < 24 and 0 <= int(mm) < 60:
+                            tm = f"{int(hh):02d}:{int(mm):02d}"
+                    except ValueError:
+                        pass
+            if days:
+                p.setdefault("schedule", {})["days"] = days
+            if tm:
+                p.setdefault("schedule", {})["time"] = tm
+            self.save_profile(chat_id, p)
         if not arg or arg.strip().lower() == "show":
-            sch = p.get("schedule") or {}
-            self.send(chat_id, f"Расписание: {','.join(sch.get('days') or [])} в {sch.get('time')}. "
-                               f"Команда: /collect. Предполёт: за {p.get('loved_product_preflight', {}).get('hours_before', 24)} ч. "
-                               f"Изменить: /triggers wed,sat 15:00")
-            return
-        toks = arg.split()
-        days = None
-        tm = None
-        for t in toks:
-            low = t.lower()
-            if "," in low or low in ("wed", "sat", "mon", "tue", "thu", "fri", "sun"):
-                days = [d.strip()[:3] for d in low.replace(";", ",").split(",") if d.strip()]
-            elif ":" in low:
-                try:
-                    hh, mm = low.split(":")[:2]
-                    if 0 <= int(hh) < 24 and 0 <= int(mm) < 60:
-                        tm = f"{int(hh):02d}:{int(mm):02d}"
-                except ValueError:
-                    pass
-        if days:
-            p.setdefault("schedule", {})["days"] = days
-        if tm:
-            p.setdefault("schedule", {})["time"] = tm
-        self.save_profile(chat_id, p)
-        sch = p.get("schedule") or {}
-        self.send(chat_id, f"Расписание: {','.join(sch.get('days') or [])} в {sch.get('time')}")
+            self.show_triggers(chat_id)
 
     def cmd_manifest(self, chat_id: int, arg: str):
         p = self.profile(chat_id)
@@ -786,11 +969,7 @@ class GroceryBot:
             elif low == "reset":
                 p["manifest"] = []
             self.save_profile(chat_id, p)
-        items = p["manifest"]
-        if not items:
-            self.send(chat_id, "Манифест пуст. /manifest +говядина — повышенный приоритет; /manifest -сыр — не брать.")
-        else:
-            self.send(chat_id, "\n".join(f"{m['level']}: {m['item']}" for m in items))
+        self.show_manifest(chat_id)
 
     def maybe_trigger(self, chat_id: int, text: str, msg: dict):
         if "собирай" in text.lower():
@@ -1082,7 +1261,7 @@ class GroceryBot:
                 if self._question_allowed(level, lvl):
                     out.append(text)
             if level == "all":
-                out.append("Количество вопросов можно уменьшить в настройках: /voprosy")
+                out.append("Количество вопросов можно уменьшить в меню: Вопросы.")
         # dedupe the hint line
         seen, res = set(), []
         for line in out:

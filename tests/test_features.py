@@ -117,22 +117,13 @@ def test_accounts_help():
 def test_accounts_connect_vkusvill_and_lenta():
     bot, api, _, _ = _bot()
     bot.cmd(1, {}, "/accounts connect vkusvill")
-    # without saved keys the bot shows the accounts screen with a "keys" button
     assert "ключи не заданы" in api.sent[-1][1]
-
-    bot.profile(1)["accounts"]["vkusvill"] = {"connected": True}
-    bot.cmd(1, {}, "/accounts connect vkusvill")
-    assert "уже отмечен как подключённый" in api.sent[-1][1]
 
     bot.cmd(1, {}, "/accounts connect lenta")
     assert "авторизация не требуется" in api.sent[-1][1].lower()
 
     bot.cmd(1, {}, "/accounts connect")
-    assert "Укажите магазин" in api.sent[-1][1]
-
-    bot.cmd(1, {}, "/accounts foo")
-    assert "Неизвестная подкоманда" in api.sent[-1][1]
-    assert "/accounts help" in api.sent[-1][1]
+    assert "Аккаунты магазинов" in api.sent[-1][1]
 
 
 def test_preflight_sends_link_and_records():
@@ -196,10 +187,10 @@ def test_menu_command_and_keyboard():
 
 def test_menu_callback_actions():
     bot, api, _, _ = _bot()
-    for act in ["byudzhet", "porog", "voprosy", "adres", "accounts", "profil", "pomoshch", "manifest", "balans", "triggery"]:
-        n = len(api.sent)
+    for act in ["byudzhet", "porog", "voprosy", "adres", "accounts", "profil", "pomoshch", "manifest", "balans", "triggery", "settings"]:
+        n = len(api.edited)
         bot.handle_callback({"id": "c", "data": f"menu:{act}", "message": {"chat": {"id": 1}, "message_id": 2}})
-        assert len(api.sent) > n, act
+        assert len(api.edited) > n, act
 
 def test_menu_callback_sbros_and_sobiray():
     vv = SeqProvider("vkusvill", "ВкусВилл", {"говядина": [_prod(1, 1000)]})
@@ -213,22 +204,19 @@ def test_menu_callback_sbros_and_sobiray():
 def test_menu_magaziny_callback_shows_keyboard():
     bot, api, _, _ = _bot()
     bot.handle_callback({"id": "c", "data": "menu:magaziny", "message": {"chat": {"id": 1}, "message_id": 2}})
-    assert "магазины" in api.sent[-1][1].lower()
+    assert "магазины" in api.edited[-1][1].lower()
 
 
-def test_menu_english_commands_and_russian_aliases():
+def test_menu_only_menu_command_and_no_emojis():
+    import re
     from grocery.bot import COMMANDS, ALIASES
     names = [c for c, _ in COMMANDS]
-    assert names[:15] == ["menu", "collect", "settings", "stores", "address", "triggers", "budget",
-                          "threshold", "balance", "priority", "questions", "manifest", "reset",
-                          "profile", "accounts"]
-    assert "help" in names
-    assert "accounts_vkusvill_set" not in names  # credentials are entered via buttons, not a long command
-    # no transliteration left
-    for c in names:
-        assert c not in ("sobiray", "nastroyki", "magaziny", "adres", "triggery", "byudzhet",
-                         "porog", "balans", "prioritet", "voprosy", "sbros", "profil", "pomoshch")
-    # Russian typed aliases still resolve
+    assert names == ["menu"]
+    bot, api, _, _ = _bot()
+    kb = bot.menu_keyboard(1)
+    for row in kb["inline_keyboard"]:
+        for b in row:
+            assert not re.search(r'[\U0001F300-\U0001FAFF\u2600-\u27BF]', b["text"]), b["text"]
     assert ALIASES["меню"] == "menu"
     assert ALIASES["собирай"] == "collect"
     assert ALIASES["настройки"] == "settings"

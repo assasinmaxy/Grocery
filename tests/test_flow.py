@@ -91,7 +91,7 @@ def test_unknown_store_ignored():
 def test_address_without_arg_prompt():
     bot, api, vv, ln = _bot_with({}, {})
     bot.cmd(1, {}, "/address")
-    assert "Напишите" in api.sent[-1][1]
+    assert "Адрес доставки" in api.sent[-1][1]
 
 
 def test_budget_bad_value_keeps_old():
@@ -103,7 +103,7 @@ def test_budget_bad_value_keeps_old():
 def test_balance_no_args_shows():
     bot, api, vv, ln = _bot_with({}, {})
     bot.cmd(1, {}, "/balance")
-    assert "vkusvill" in api.sent[-1][1]
+    assert "ВкусВилл" in api.sent[-1][1]
 
 
 def test_questions_default_all():
