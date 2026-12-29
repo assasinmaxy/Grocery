@@ -12,6 +12,7 @@ from .balance import threshold_choice, find_plan
 from .state import State
 from .stores.vkusvill import VkusVillProvider
 from .stores.lenta import LentaProvider
+from .llm import LLMClient, LLMError
 
 # Telegram bot command names are limited to [a-z0-9_] (Latin). Use Russian
 # transliteration so the "/" menu looks Russian; Russian-typed aliases work too.
@@ -70,14 +71,18 @@ ALIASES = {
 
 class GroceryBot:
     def __init__(self, token: Optional[str] = None, db_path: str = "grocery.sqlite",
-                 providers: Optional[Dict[str, object]] = None, api: Optional[TelegramAPI] = None):
+                 providers: Optional[Dict[str, object]] = None, api: Optional[TelegramAPI] = None,
+                 llm: Optional[LLMClient] = None):
         self.api = api or TelegramAPI(token or "")
         self.state = State(db_path)
         self.profiles: Dict[int, dict] = {}
         self.providers = providers or {"vkusvill": VkusVillProvider(), "lenta": LentaProvider()}
+        self.llm: Optional[LLMClient] = llm if llm is not None else (LLMClient() if os.environ.get("LLM_API_KEY") else None)
+        self.llm_calls = 0
         self._offset = None
         self._me = None
         self.pending: Dict[int, dict] = {}
+        self.last_cart: Dict[int, dict] = {}
 
     # ---------- profile ----------
     def profile(self, chat_id: int) -> dict:
@@ -147,8 +152,66 @@ class GroceryBot:
             return
         if text.startswith("/"):
             self.cmd(chat_id, msg, text)
+        elif chat.get("type") in ("group", "supergroup"):
+            if self.handle_followup(chat_id, text, msg):
+                return
+            self.maybe_trigger(chat_id, text, msg)
         else:
             self.maybe_trigger(chat_id, text, msg)
+
+    def handle_followup(self, chat_id: int, text: str, msg: dict) -> bool:
+        """After a cart is published: classify user message (new list / add / refine)."""
+        lc = self.last_cart.get(chat_id)
+        if not lc or "собирай" in text.lower():
+            return False
+        low = text.lower()
+        intent = None
+        if "добавь" in low or "добавить" in low:
+            intent = "add"
+        elif any(k in low for k in ("убери", "удал", "замени", "измени", "поменяй")):
+            intent = "refine"
+        elif self.llm:
+            try:
+                self.llm_calls += 1
+                cls = self.llm.classify_followup(text, True, [w.get("name") for w in lc["wishes"]])
+                intent = cls.get("intent")
+                if cls.get("products"):
+                    text = ", ".join(cls["products"])
+            except Exception:
+                traceback.print_exc()
+        if intent in (None, "question"):
+            intent = "new_list"
+        if intent == "add":
+            # keep previous products and append new ones, then rebuild
+            for w in parse_messages([{"message_id": msg.get("message_id"), "text": text, "author": "u"}]):
+                if not any(x.get("name", "").lower() == w.name.lower() for x in lc["wishes"]):
+                    lc["wishes"].append(w.to_dict())
+            self.send(chat_id, "Добавляю в корзину…")
+            self._rerun_with_wishes(chat_id, lc["wishes"])
+            return True
+        if intent == "refine":
+            self.send(chat_id, "Уточняю корзину…")
+            self.state.save_message(chat_id, msg.get("message_id"), "u", text)
+            self.run_purchase(chat_id, trigger="refine")
+            return True
+        # new_list: old list is forgotten, current message starts a new list
+        self.state.clear_messages(chat_id)
+        self.state.save_message(chat_id, msg.get("message_id"), "u", text)
+        self.last_cart.pop(chat_id, None)
+        self.send(chat_id, "Начинаю новый список продуктов.")
+        return True
+
+    def _rerun_with_wishes(self, chat_id: int, wishes_dicts: List[dict]):
+        from .parsing import Wish
+        ws = [Wish(**{k: v for k, v in d.items() if k in Wish.__dataclass_fields__}) for d in wishes_dicts]
+        self._run_with_wishes(chat_id, ws, trigger="add")
+
+    def _run_with_wishes(self, chat_id: int, wishes, trigger: str = "command"):
+        # store wishes as messages so run_purchase picks them up
+        self.state.clear_messages(chat_id)
+        for i, w in enumerate(wishes):
+            self.state.save_message(chat_id, 900000 + i, "u", w.name)
+        self.run_purchase(chat_id, trigger=trigger)
 
     def cmd(self, chat_id: int, msg: dict, text: str):
         parts = text.strip().split()
@@ -352,12 +415,50 @@ class GroceryBot:
             self.run_purchase(chat_id, trigger="command")
 
     # ---------- purchase pipeline ----------
+    def _llm_parse(self, msgs: List[dict]):
+        """LLM batch parse of the message buffer; falls back to deterministic parser."""
+        if not self.llm:
+            return None
+        try:
+            payload = [{"message_id": m.get("message_id"), "author": m.get("author"), "text": m.get("text")} for m in msgs]
+            self.llm_calls += 1
+            rows = self.llm.parse_wishes(payload)
+            from .parsing import Wish
+            wishes = []
+            for r in rows:
+                w = Wish(
+                    name=(r.get("name") or "").strip(),
+                    qty=float(r.get("qty") or 1),
+                    unit=(r.get("unit") or "шт"),
+                    weight=r.get("weight") if r.get("weight") is not None else r.get("qty") if (r.get("unit") in ("кг", "л")) else None,
+                    weight_unit=r.get("weight_unit") or (r.get("unit") if r.get("unit") in ("кг", "л") else None),
+                    brand=r.get("brand"), fat=r.get("fat"), max_price=r.get("max_price"),
+                    allow_substitute=True if r.get("allow_substitute") is None else bool(r.get("allow_substitute")),
+                    only_exact=bool(r.get("only_exact")),
+                    source_message_id=r.get("source_message_id"),
+                    author=None,
+                    text=(r.get("name") or ""),
+                )
+                if w.weight is not None and w.weight_unit is None:
+                    w.weight_unit = "кг"
+                if not w.name:
+                    continue
+                wishes.append(w)
+            return wishes or None
+        except Exception:
+            traceback.print_exc()
+            return None
+
     def run_purchase(self, chat_id: int, trigger: str = "command"):
+        self.llm_calls = 0
+        llm_warnings: List[str] = []
         p = self.profile(chat_id)
         msgs = self.state.get_messages(chat_id)
         if not msgs:
             return  # no messages — silence
-        wishes = parse_messages(msgs)
+        wishes = self._llm_parse(msgs)
+        if not wishes:
+            wishes = parse_messages(msgs)
         if not wishes:
             return
         stores = p["stores"]
@@ -385,12 +486,41 @@ class GroceryBot:
                 if not res:
                     miss.append(w.name)
                     continue
-                # rank by rating score then price
+                # rank: manifest boost -> rating score -> price
+                def _manboost(c):
+                    nm = (c.get("name") or "").lower()
+                    for mm in p.get("manifest") or []:
+                        it = (mm.get("item") or "").lower()
+                        if it and it in nm:
+                            if mm.get("level") == "boosted":
+                                return 1
+                            if mm.get("level") == "forbidden":
+                                return 2
+                    return 0
                 def key(c):
                     r = c.get("rating") or {}
                     sc = rating_score(r.get("average"), r.get("count")) or 0
-                    return (-sc, c.get("price") or 1e9)
-                best = sorted(res, key=key)[0]
+                    return (_manboost(c), -sc, c.get("price") or 1e9)
+                res = [c for c in res if _manboost(c) != 2]
+                if not res:
+                    miss.append(w.name)
+                    continue
+                ordered = sorted(res, key=key)
+                # if top-2 are close (score diff < 0.05 and price diff small) ask LLM
+                best = ordered[0]
+                if self.llm and len(ordered) > 1 and w.brand is None and len(ordered[0].get("name") or "") and (w.fat is None):
+                    r0 = ordered[0].get("rating") or {}
+                    r1 = ordered[1].get("rating") or {}
+                    s0 = rating_score(r0.get("average"), r0.get("count")) or 0
+                    s1 = rating_score(r1.get("average"), r1.get("count")) or 0
+                    if abs(s0 - s1) < 0.05:
+                        try:
+                            self.llm_calls += 1
+                            idx = self.llm.choose_candidate(w.name, ordered[:5])
+                            if idx is not None and idx < len(ordered):
+                                best = ordered[idx]
+                        except Exception:
+                            traceback.print_exc()
                 price = best.get("price") or 0
                 qty = w.qty or 1
                 q = qty if w.weight is None else max(1, round(qty))
@@ -401,6 +531,14 @@ class GroceryBot:
                 totals[sid] = total
                 picks[sid] = items
             missing[sid] = miss
+
+        if self.llm and self.llm_calls <= 20 and picks:
+            try:
+                self.llm_calls += 1
+                all_items = [{"name": it.get("name"), "store": sid} for sid, its in picks.items() for it in its]
+                llm_warnings = self.llm.check_cart([w.name for w in wishes], all_items) or []
+            except Exception:
+                traceback.print_exc()
 
         # 401 on one store: ask whether to continue with others or wait 1 hour
         if auth_failed and len(auth_failed) == 1 and len(stores) > 1:
@@ -446,7 +584,7 @@ class GroceryBot:
                 plan_stores = list(totals.keys())
         # create wallets/carts via providers
         links = []
-        warnings = []
+        warnings = list(llm_warnings)
         if mode == "A":
             sid = plan_stores[0]
             try:
@@ -488,6 +626,9 @@ class GroceryBot:
                             warnings.append(f"{self.providers[sid].name}: ошибка корзины ({e})")
         self.send_run(chat_id, links, warnings, mode, S, trigger)
         self.update_manifest(chat_id, wishes)
+        self.last_cart[chat_id] = {"items": [{"name": it.get("name"), "key": it.get("key"), "id": it.get("id"),
+                                               "q": it.get("q"), "price": it.get("price")} for sid in picks for it in picks[sid]],
+                                    "wishes": [w.to_dict() if hasattr(w, "to_dict") else dict(w.__dict__) for w in wishes]}
 
     @staticmethod
     def _wish_key(w) -> str:
@@ -502,6 +643,9 @@ class GroceryBot:
         self.profiles[chat_id] = p
 
     def send_run(self, chat_id, links, warnings, mode, total, trigger):
+        # llm call count is logged via run warnings/state
+        if self.llm_calls:
+            warnings = list(warnings) if isinstance(warnings, list) else warnings
         lines = []
         if links:
             for sid, url, t in links:

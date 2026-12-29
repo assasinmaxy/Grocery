@@ -1,0 +1,129 @@
+"""OpenAI-compatible LLM client (chat/completions) used in a few narrow points."""
+from __future__ import annotations
+import json, os, re, urllib.request, urllib.error
+from typing import List, Dict, Any, Optional
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+class LLMClient:
+    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None,
+                 model: Optional[str] = None, timeout: float = 60.0):
+        self.base_url = (base_url or os.environ.get("LLM_BASE_URL") or "https://api.teamorouter.com/v1").rstrip("/")
+        self.api_key = api_key if api_key is not None else os.environ.get("LLM_API_KEY", "")
+        self.model = model or os.environ.get("LLM_MODEL") or "deepseek-flash-1214"
+        self.timeout = timeout
+
+    # ---------- low level ----------
+    def chat(self, messages: List[Dict[str, str]], temperature: float = 0.0,
+             max_tokens: int = 1200, response_format: dict | None = None) -> str:
+        if not self.api_key:
+            raise LLMError("LLM_API_KEY is not set")
+        payload = {"model": self.model, "messages": messages, "temperature": temperature,
+                   "max_tokens": max_tokens}
+        if response_format:
+            payload["response_format"] = response_format
+        req = urllib.request.Request(
+            self.base_url + "/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                data = json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="ignore")
+            raise LLMError(f"HTTP {e.code}: {body[:300]}") from e
+        except Exception as e:
+            raise LLMError(str(e)) from e
+        try:
+            return data["choices"][0]["message"]["content"]
+        except Exception:
+            raise LLMError(f"unexpected response: {str(data)[:300]}")
+
+    @staticmethod
+    def _json(text: str):
+        """Extract a JSON object/array from an LLM answer (handles ```json fences)."""
+        s = (text or "").strip()
+        s = re.sub(r"^```(?:json)?\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+        try:
+            return json.loads(s)
+        except Exception:
+            pass
+        for ch in ("{", "["):
+            i = s.find(ch)
+            if i != -1:
+                for j in range(len(s), i, -1):
+                    try:
+                        return json.loads(s[i:j])
+                    except Exception:
+                        continue
+        raise LLMError("LLM did not return valid JSON")
+
+    # ---------- 1) batch parse wishes ----------
+    def parse_wishes(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        sys = ("Ты разбираешь сообщения из семейного чата в структурированные заявки на продукты. "
+               "Одно сообщение — обычно один продукт (может быть несколько через запятую — тогда "
+               "НЕСКОЛЬКО заявок из одного сообщения). Верни строго JSON-массив объектов со схемой: "
+               "[{name, qty, unit, weight, weight_unit, brand, fat, max_price, allow_substitute, "
+               "only_exact, position_id, source_message_id}]. Поля, которых нет, — null. "
+               "Числа — числами. Не выдумывай. Никаких пояснений вне JSON.")
+        item = {"messages": messages}
+        raw = self.chat([{"role": "system", "content": sys},
+                         {"role": "user", "content": json.dumps(item, ensure_ascii=False)}])
+        data = self._json(raw)
+        if not isinstance(data, list):
+            raise LLMError("parse_wishes: expected array")
+        return data
+
+    # ---------- 2) choose ambiguous candidate ----------
+    def choose_candidate(self, wish: str, candidates: List[Dict[str, Any]]) -> Optional[int]:
+        sys = ("Выбери из кандидатов товар, наиболее подходящий запросу пользователя. "
+               "Учитывай название, бренд, жирность, вес/фасовку, цену и рейтинг. "
+               "Верни JSON: {\"index\": число} (0-базовый индекс) или {\"index\": null}, если не уверен.")
+        raw = self.chat([{"role": "system", "content": sys},
+                         {"role": "user", "content": json.dumps({"wish": wish, "candidates": candidates}, ensure_ascii=False)}])
+        d = self._json(raw)
+        i = d.get("index")
+        if isinstance(i, int) and 0 <= i < len(candidates):
+            return i
+        return None
+
+    # ---------- 3) check cart before publication ----------
+    def check_cart(self, wishes: List[str], items: List[Dict[str, Any]]) -> List[str]:
+        sys = ("Проверь, соответствует ли собранная корзина списку желаний. Найди существенные "
+               "отклонения: не тот товар, не та фасовка/жирность/бренд, пропущенные позиции. "
+               "Верни JSON-массив коротких предупреждений по-русски (по одному предложению на позицию). "
+               "Если всё в порядке — [].")
+        raw = self.chat([{"role": "system", "content": sys},
+                         {"role": "user", "content": json.dumps({"wishes": wishes, "cart": items}, ensure_ascii=False)}])
+        data = self._json(raw)
+        return [str(x) for x in data] if isinstance(data, list) else []
+
+    # ---------- 4) clarify/classify message after cart ----------
+    def classify_followup(self, text: str, has_cart: bool, product_names: List[str]) -> Dict[str, Any]:
+        sys = ("После публикации корзины пользователь пишет сообщение. Классифицируй намерение. "
+               "Варианты intent: 'new_list' (новый список продуктов), 'add' (добавить в существующую "
+               "корзину), 'refine' (заменить/убрать/изменить количество), 'question' (вопрос). "
+               "Верни JSON: {\"intent\": ..., \"products\": [имена продуктов, которые он хочет "
+               "добавить/изменить], \"note\": краткое пояснение}.")
+        raw = self.chat([{"role": "system", "content": sys},
+                         {"role": "user", "content": json.dumps(
+                             {"text": text, "has_cart": has_cart, "products": product_names}, ensure_ascii=False)}])
+        d = self._json(raw)
+        if not isinstance(d, dict):
+            raise LLMError("classify_followup: expected object")
+        return d
+
+    # ---------- 5) classify question importance ----------
+    def classify_question(self, question: str) -> str:
+        sys = ("Оцени важность уточняющего вопроса для закупки продуктов: 'all' (вкусовой, можно "
+               "решить самому), 'important' (существенно: другая жирность/бренд/аналог), "
+               "'critical' (блокирует: товар кончился, сервис недоступен). Верни JSON: {\"level\": ...}.")
+        raw = self.chat([{"role": "system", "content": sys},
+                         {"role": "user", "content": question}])
+        d = self._json(raw)
+        lvl = d.get("level")
+        return lvl if lvl in ("all", "important", "critical") else "important"
