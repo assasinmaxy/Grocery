@@ -179,8 +179,8 @@ def test_blocking_question_alt_and_yes_actually_updates_cart_links():
 
     ln = TrackingProv("lenta", "Лента", {
         "печенье": [
-            _c("bad1", "Сок с печеньем, 200мл", 60),
             _c("good1", "Печенье сдобное, 250г", 120),
+            _c("bad1", "Печенье овсяное, 200г", 60),
         ],
     })
     llm = FakeLLM(
@@ -197,13 +197,13 @@ def test_blocking_question_alt_and_yes_actually_updates_cart_links():
     q_card = [(t, rm) for _, t, rm in api.sent if rm and "inline_keyboard" in rm][0]
     alt_cb = q_card[1]["inline_keyboard"][0][2]["callback_data"]
     bot.handle_callback({"id": "c1", "data": alt_cb, "message": {"chat": {"id": 1}, "message_id": 70}})
-    assert "Замена: Печенье сдобное, 250г" in api.edited[-1][2]
+    assert "Замена: Печенье овсяное, 200г" in api.edited[-1][2]
     # Now press "Да" -> cart IS created and contains the replaced item!
     yes_cb = api.edited[-1][3]["inline_keyboard"][0][0]["callback_data"]
     bot.handle_callback({"id": "c2", "data": yes_cb, "message": {"chat": {"id": 1}, "message_id": 70}})
     assert len(created_items) == 1
-    assert created_items[0]["name"] == "Печенье сдобное, 250г"
-    assert any("Лента: 120 ₽" in t for _, t, _ in api.sent)
+    assert created_items[0]["name"] == "Печенье овсяное, 200г"
+    assert any("Лента: 60 ₽" in t for _, t, _ in api.sent)
 
 
 def test_audit_logger_writes_and_prunes(tmp_path):
