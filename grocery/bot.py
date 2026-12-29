@@ -70,6 +70,7 @@ class GroceryBot:
         self.setup_state: Dict[int, dict] = {}
         self._last_sched: Dict[int, str] = {}
         self._last_preflight: Dict[int, str] = {}
+        self._last_menu_msg: Dict[int, int] = {}
 
     # ---------- profile ----------
     def profile(self, chat_id: int) -> dict:
@@ -235,7 +236,7 @@ class GroceryBot:
         elif cmd == "budget":
             self.cmd_set_number(chat_id, "budget", arg, "Бюджет, ₽")
         elif cmd == "threshold":
-            self.cmd_set_number(chat_id, "switch_threshold", arg, "Порог режима A/B, ₽")
+            self.cmd_set_number(chat_id, "switch_threshold", arg, "Порог разделения корзин, ₽")
         elif cmd == "balance":
             self.cmd_balance(chat_id, arg)
         elif cmd == "priority":
@@ -246,7 +247,7 @@ class GroceryBot:
             self.cmd_manifest(chat_id, arg)
         elif cmd == "reset":
             self.state.clear_messages(chat_id)
-            self.show_info(chat_id, "Список продуктов сброшен. Со старой корзиной больше не работаем.")
+            self.show_info(chat_id, "Список продуктов очищен. Накопленные пожелания удалены, настройки и аккаунты сохранены.")
         elif cmd == "settings":
             self.show_settings(chat_id)
         elif cmd == "triggers":
@@ -270,18 +271,41 @@ class GroceryBot:
         except Exception:
             pass
 
-    def _render(self, chat_id: int, text: str, kb: dict | None = None, edit_message_id: int | None = None):
-        if edit_message_id:
-            payload = {"chat_id": chat_id, "message_id": edit_message_id, "text": text}
+    def _render(self, chat_id: int, text: str, kb: dict | None = None, edit_message_id: int | None = None, is_menu: bool = True):
+        target_mid = edit_message_id or (self._last_menu_msg.get(chat_id) if is_menu else None)
+        if target_mid:
+            payload = {"chat_id": chat_id, "message_id": target_mid, "text": text}
             if kb is not None:
                 payload["reply_markup"] = kb
             try:
                 res = self.api.call_json("editMessageText", payload)
-                if isinstance(res, dict) and res.get("ok"):
-                    return res
+                if isinstance(res, dict):
+                    if res.get("ok"):
+                        if is_menu:
+                            self._last_menu_msg[chat_id] = target_mid
+                        return res
+                    desc = (res.get("description") or "").lower()
+                    if "message is not modified" in desc:
+                        if is_menu:
+                            self._last_menu_msg[chat_id] = target_mid
+                        return {"ok": True, "result": {"message_id": target_mid}}
             except Exception:
                 pass
-        return self.send(chat_id, text, reply_markup=kb) if kb is not None else self.send(chat_id, text)
+            # edit failed for another reason -> delete old menu so we never stack duplicates
+            if is_menu:
+                self._delete_message(chat_id, target_mid)
+                if self._last_menu_msg.get(chat_id) == target_mid:
+                    self._last_menu_msg.pop(chat_id, None)
+        elif is_menu:
+            old_mid = self._last_menu_msg.pop(chat_id, None)
+            if old_mid:
+                self._delete_message(chat_id, old_mid)
+        res = self.send(chat_id, text, reply_markup=kb) if kb is not None else self.send(chat_id, text)
+        if is_menu and isinstance(res, dict) and res.get("ok"):
+            new_mid = (res.get("result") or {}).get("message_id")
+            if new_mid:
+                self._last_menu_msg[chat_id] = new_mid
+        return res
 
     @staticmethod
     def _back_row(target: str = "menu:main") -> list:
@@ -290,20 +314,10 @@ class GroceryBot:
     def menu_keyboard(self, chat_id: int):
         rows = [
             [{"text": "Собрать сейчас", "callback_data": "menu:collect"}],
-            [{"text": "Магазины", "callback_data": "menu:stores"},
-             {"text": "Приоритет магазинов", "callback_data": "menu:priority"}],
-            [{"text": "Бюджет", "callback_data": "menu:budget"},
-             {"text": "Порог A/B", "callback_data": "menu:threshold"}],
-            [{"text": "Порог балансировки", "callback_data": "menu:balance"},
-             {"text": "Расписание", "callback_data": "menu:triggers"}],
-            [{"text": "Вопросы", "callback_data": "menu:questions"},
-             {"text": "Манифест", "callback_data": "menu:manifest"}],
-            [{"text": "Адрес", "callback_data": "menu:address"},
-             {"text": "Аккаунты", "callback_data": "menu:accounts"}],
-            [{"text": "Настройки", "callback_data": "menu:settings"},
-             {"text": "Профиль", "callback_data": "menu:profile"}],
-            [{"text": "Сбросить список", "callback_data": "menu:reset"},
-             {"text": "Справка", "callback_data": "menu:help"}],
+            [{"text": "Настройки", "callback_data": "menu:settings"}],
+            [{"text": "Аккаунты магазинов", "callback_data": "menu:accounts"}],
+            [{"text": "Очистить список продуктов", "callback_data": "menu:reset"}],
+            [{"text": "Справка", "callback_data": "menu:help"}],
         ]
         return {"inline_keyboard": rows}
 
@@ -311,8 +325,8 @@ class GroceryBot:
         p = self.profile(chat_id)
         text = (
             "Главное меню\n"
-            f"Магазины: {', '.join(p['stores'])}\n"
-            f"Бюджет: {p['budget']} ₽ | Порог A/B: {p['switch_threshold']} ₽"
+            f"Магазины: {', '.join(self.providers[s].name if s in self.providers else s for s in p['stores'])}\n"
+            f"Бюджет: {p['budget']:g} ₽ | Разделение от: {p['switch_threshold']:g} ₽"
         )
         return self._render(chat_id, text, self.menu_keyboard(chat_id), edit_message_id)
 
@@ -324,8 +338,8 @@ class GroceryBot:
         return (
             "Я собираю продукты в выбранных магазинах по вашим сообщениям.\n"
             "Пишите по одному продукту в сообщении, например: говядина.\n"
-            "Запуск происходит по расписанию или по нажатию кнопки Собрать сейчас (либо по слову Собирай).\n"
-            "Все настройки выполняются кнопками в этом меню — команды вводить не нужно."
+            "Запуск происходит по расписанию, по кнопке Собрать сейчас или по слову Собирай.\n"
+            "Все параметры можно менять в разделе Настройки."
         )
 
     def show_help(self, chat_id: int, edit_message_id: int | None = None):
@@ -334,31 +348,49 @@ class GroceryBot:
     def settings_text(self, chat_id: int) -> str:
         p = self.profile(chat_id)
         sch = p.get("schedule") or {}
+        stores_s = ", ".join(self.providers[s].name if s in self.providers else s for s in p["stores"])
+        prio_s = ", ".join(self.providers[s].name if s in self.providers else s for s in p["store_priority"])
+        bm_s = ", ".join(
+            f"{self.providers[k].name if k in self.providers else k} {v:g} ₽"
+            for k, v in p["balance_min_cart"].items()
+        )
+        ql_map = {"all": "все", "important": "важные", "critical": "критичные"}
+        ql_s = ql_map.get(p.get("question_level", "all"), p.get("question_level", "all"))
         return (
-            f"Настройки чата {chat_id}\n"
-            f"Магазины: {', '.join(p['stores'])}\n"
-            f"Приоритет: {', '.join(p['store_priority'])}\n"
-            f"Порог A/B: {p['switch_threshold']} ₽ | Разница для балансировки: {p['balance_diff_threshold']} ₽\n"
-            f"Пороги балансировки: {p['balance_min_cart']}\n"
-            f"Бюджет: {p['budget']} ₽\n"
-            f"Уровень вопросов: {p['question_level']}\n"
+            "Настройки чата\n"
+            f"Магазины: {stores_s}\n"
+            f"Приоритет: {prio_s}\n"
+            f"Бюджет: {p['budget']:g} ₽\n"
+            f"Разделение на несколько корзин от: {p['switch_threshold']:g} ₽\n"
+            f"Разница для разделения: {p['balance_diff_threshold']:g} ₽\n"
+            f"Минимум корзины при разделении: {bm_s}\n"
             f"Расписание: {', '.join(sch.get('days') or [])} в {sch.get('time')}\n"
+            f"Вопросы: {ql_s}\n"
+            f"Манифест: {len(p.get('manifest') or [])} записей\n"
             f"Адрес: {p.get('address') or 'не задан'}"
         )
 
+    def settings_keyboard(self, chat_id: int):
+        rows = [
+            [{"text": "Магазины", "callback_data": "menu:stores"}],
+            [{"text": "Приоритет магазинов", "callback_data": "menu:priority"}],
+            [{"text": "Бюджет", "callback_data": "menu:budget"}],
+            [{"text": "Порог разделения корзин", "callback_data": "menu:threshold"}],
+            [{"text": "Разница для разделения", "callback_data": "menu:diff"}],
+            [{"text": "Минимум корзины при разделении", "callback_data": "menu:balance"}],
+            [{"text": "Расписание", "callback_data": "menu:triggers"}],
+            [{"text": "Уровень вопросов", "callback_data": "menu:questions"}],
+            [{"text": "Манифест предпочтений", "callback_data": "menu:manifest"}],
+            [{"text": "Адрес доставки", "callback_data": "menu:address"}],
+            self._back_row("menu:main"),
+        ]
+        return {"inline_keyboard": rows}
+
     def show_settings(self, chat_id: int, edit_message_id: int | None = None):
-        return self.show_info(chat_id, self.settings_text(chat_id), edit_message_id)
+        return self._render(chat_id, self.settings_text(chat_id), self.settings_keyboard(chat_id), edit_message_id)
 
     def show_profile(self, chat_id: int, edit_message_id: int | None = None):
-        p = dict(self.profile(chat_id))
-        if p.get("oauth"):
-            oa = dict(p["oauth"])
-            if oa.get("client_secret"):
-                oa["client_secret"] = "***"
-            if oa.get("tokens"):
-                oa["tokens"] = {"authorized": True}
-            p["oauth"] = oa
-        return self.show_info(chat_id, "Профиль чата:\n" + to_yaml(p)[:3500], edit_message_id)
+        return self.show_settings(chat_id, edit_message_id)
 
     # ---------- submenus ----------
     def show_stores(self, chat_id: int, edit_message_id: int | None = None):
@@ -367,7 +399,7 @@ class GroceryBot:
             [{"text": f"{'[x]' if s in p['stores'] else '[ ]'} {self.providers[s].name}", "callback_data": f"store:{s}"}]
             for s in self.providers
         ]
-        rows.append(self._back_row())
+        rows.append(self._back_row("menu:settings"))
         return self._render(chat_id, "Выберите магазины для закупки:", {"inline_keyboard": rows}, edit_message_id)
 
     def cmd_stores(self, chat_id: int, arg: str):
@@ -385,11 +417,9 @@ class GroceryBot:
         p = self.profile(chat_id)
         cur = ", ".join(self.providers[s].name if s in self.providers else s for s in p["store_priority"])
         rows = []
-        sids = list(self.providers.keys())
-        if len(sids) >= 2:
-            rows.append([{"text": f"Сначала {self.providers[sids[0]].name}", "callback_data": f"prio:{sids[0]}"}])
-            rows.append([{"text": f"Сначала {self.providers[sids[1]].name}", "callback_data": f"prio:{sids[1]}"}])
-        rows.append(self._back_row())
+        for s in self.providers:
+            rows.append([{"text": f"Сначала {self.providers[s].name}", "callback_data": f"prio:{s}"}])
+        rows.append(self._back_row("menu:settings"))
         return self._render(chat_id, f"Текущий приоритет: {cur}\nВыберите основной магазин:", {"inline_keyboard": rows}, edit_message_id)
 
     def show_budget(self, chat_id: int, edit_message_id: int | None = None):
@@ -399,9 +429,9 @@ class GroceryBot:
              {"text": "5000 ₽", "callback_data": "num:budget:5000"},
              {"text": "10000 ₽", "callback_data": "num:budget:10000"}],
             [{"text": "Ввести своё значение", "callback_data": "ask:budget"}],
-            self._back_row(),
+            self._back_row("menu:settings"),
         ]
-        return self._render(chat_id, f"Бюджет на закупку: {p['budget']} ₽", {"inline_keyboard": rows}, edit_message_id)
+        return self._render(chat_id, f"Бюджет на закупку: {p['budget']:g} ₽", {"inline_keyboard": rows}, edit_message_id)
 
     def show_threshold(self, chat_id: int, edit_message_id: int | None = None):
         p = self.profile(chat_id)
@@ -410,9 +440,32 @@ class GroceryBot:
              {"text": "3000 ₽", "callback_data": "num:switch_threshold:3000"},
              {"text": "5000 ₽", "callback_data": "num:switch_threshold:5000"}],
             [{"text": "Ввести своё значение", "callback_data": "ask:threshold"}],
-            self._back_row(),
+            self._back_row("menu:settings"),
         ]
-        return self._render(chat_id, f"Порог переключения режима A/B: {p['switch_threshold']} ₽", {"inline_keyboard": rows}, edit_message_id)
+        return self._render(
+            chat_id,
+            f"Порог разделения на несколько корзин: {p['switch_threshold']:g} ₽\n"
+            "До этой суммы собирается одна корзина, выше — возможна балансировка по магазинам.",
+            {"inline_keyboard": rows},
+            edit_message_id,
+        )
+
+    def show_diff(self, chat_id: int, edit_message_id: int | None = None):
+        p = self.profile(chat_id)
+        rows = [
+            [{"text": "200 ₽", "callback_data": "num:balance_diff_threshold:200"},
+             {"text": "300 ₽", "callback_data": "num:balance_diff_threshold:300"},
+             {"text": "500 ₽", "callback_data": "num:balance_diff_threshold:500"}],
+            [{"text": "Ввести своё значение", "callback_data": "ask:diff"}],
+            self._back_row("menu:settings"),
+        ]
+        return self._render(
+            chat_id,
+            f"Разница сумм для разделения корзин: {p['balance_diff_threshold']:g} ₽\n"
+            "Если разница между полными корзинами меньше или равна порогу, выбирается основной магазин.",
+            {"inline_keyboard": rows},
+            edit_message_id,
+        )
 
     def show_balance(self, chat_id: int, edit_message_id: int | None = None):
         p = self.profile(chat_id)
@@ -420,9 +473,9 @@ class GroceryBot:
         lines = ["Минимальная стоимость корзины в режиме балансировки:"]
         rows = []
         for sid, prov in self.providers.items():
-            lines.append(f"- {prov.name}: {bm.get(sid, 1200)} ₽")
+            lines.append(f"- {prov.name}: {bm.get(sid, 1200):g} ₽")
             rows.append([{"text": f"Изменить для {prov.name}", "callback_data": f"ask:balance:{sid}"}])
-        rows.append(self._back_row())
+        rows.append(self._back_row("menu:settings"))
         return self._render(chat_id, "\n".join(lines), {"inline_keyboard": rows}, edit_message_id)
 
     def show_triggers(self, chat_id: int, edit_message_id: int | None = None):
@@ -431,13 +484,13 @@ class GroceryBot:
         hours = (p.get("loved_product_preflight") or {}).get("hours_before", 24)
         text = (
             f"Расписание автосборки: {', '.join(sch.get('days') or [])} в {sch.get('time')}\n"
-            f"Предполёт (Любимый продукт): за {hours} ч"
+            f"Напоминание про любимый продукт: за {hours} ч"
         )
         rows = [
-            [{"text": "Ср и Сб 14:30", "callback_data": "sched:wed,sat:14:30"},
-             {"text": "Пн и Чт 18:00", "callback_data": "sched:mon,thu:18:00"}],
+            [{"text": "Ср и Сб 14:30", "callback_data": "sched:wed,sat:14:30"}],
+            [{"text": "Пн и Чт 18:00", "callback_data": "sched:mon,thu:18:00"}],
             [{"text": "Ввести своё расписание", "callback_data": "ask:schedule"}],
-            self._back_row(),
+            self._back_row("menu:settings"),
         ]
         return self._render(chat_id, text, {"inline_keyboard": rows}, edit_message_id)
 
@@ -449,7 +502,7 @@ class GroceryBot:
             [{"text": f"{'[x] ' if k == cur else ''}{label}", "callback_data": f"qlevel:{k}"}]
             for k, label in opts
         ]
-        rows.append(self._back_row())
+        rows.append(self._back_row("menu:settings"))
         return self._render(chat_id, f"Уровень уточняющих вопросов: {cur}", {"inline_keyboard": rows}, edit_message_id)
 
     def show_manifest(self, chat_id: int, edit_message_id: int | None = None):
@@ -460,10 +513,10 @@ class GroceryBot:
         else:
             text = "Манифест предпочтений:\n" + "\n".join(f"- {m['level']}: {m['item']}" for m in items[-20:])
         rows = [
-            [{"text": "Добавить в приоритет", "callback_data": "ask:manifest_boost"},
-             {"text": "Запретить продукт", "callback_data": "ask:manifest_forbid"}],
+            [{"text": "Добавить в приоритет", "callback_data": "ask:manifest_boost"}],
+            [{"text": "Запретить продукт", "callback_data": "ask:manifest_forbid"}],
             [{"text": "Очистить манифест", "callback_data": "man:reset"}],
-            self._back_row(),
+            self._back_row("menu:settings"),
         ]
         return self._render(chat_id, text, {"inline_keyboard": rows}, edit_message_id)
 
@@ -472,9 +525,15 @@ class GroceryBot:
         cur = p.get("address") or "не задан"
         rows = [
             [{"text": "Ввести адрес", "callback_data": "ask:address"}],
-            self._back_row(),
+            self._back_row("menu:settings"),
         ]
-        return self._render(chat_id, f"Адрес доставки: {cur}", {"inline_keyboard": rows}, edit_message_id)
+        return self._render(
+            chat_id,
+            f"Адрес доставки: {cur}\n"
+            "Пока сохраняется в профиле чата; для точного наличия во ВкусВилле укажите адрес в ЛК ВкусВилла.",
+            {"inline_keyboard": rows},
+            edit_message_id,
+        )
 
     # ---------- callbacks ----------
     def handle_callback(self, cq: dict):
@@ -508,6 +567,7 @@ class GroceryBot:
                 self.show_menu(chat_id, edit_message_id=mid)
             elif action in ("collect", "sobiray"):
                 self._delete_message(chat_id, mid)
+                self._last_menu_msg.pop(chat_id, None)
                 self.run_purchase(chat_id, trigger="command")
             elif action in ("stores", "magaziny"):
                 self.show_stores(chat_id, mid)
@@ -517,6 +577,8 @@ class GroceryBot:
                 self.show_budget(chat_id, mid)
             elif action in ("threshold", "porog"):
                 self.show_threshold(chat_id, mid)
+            elif action == "diff":
+                self.show_diff(chat_id, mid)
             elif action in ("balance", "balans"):
                 self.show_balance(chat_id, mid)
             elif action in ("triggers", "triggery"):
@@ -529,13 +591,13 @@ class GroceryBot:
                 self.show_address(chat_id, mid)
             elif action == "accounts":
                 self.show_accounts(chat_id, mid)
-            elif action == "settings":
+            elif action in ("settings",):
                 self.show_settings(chat_id, mid)
             elif action in ("reset", "sbros"):
                 self.state.clear_messages(chat_id)
-                self.show_info(chat_id, "Список продуктов сброшен. Со старой корзиной больше не работаем.", edit_message_id=mid)
+                self.show_info(chat_id, "Список продуктов очищен. Накопленные пожелания удалены, настройки и аккаунты сохранены.", edit_message_id=mid)
             elif action in ("profile", "profil"):
-                self.show_profile(chat_id, mid)
+                self.show_settings(chat_id, mid)
             elif action in ("help", "pomoshch"):
                 self.show_help(chat_id, mid)
             return
@@ -556,6 +618,8 @@ class GroceryBot:
             self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             if key == "budget":
                 self.show_budget(chat_id, mid)
+            elif key == "balance_diff_threshold":
+                self.show_diff(chat_id, mid)
             else:
                 self.show_threshold(chat_id, mid)
             return
@@ -642,7 +706,8 @@ class GroceryBot:
         prompts = {
             "address": ("Пришлите адрес доставки отдельным сообщением (например: Москва, ул. Ленина, 1).", "menu:address"),
             "budget": ("Пришлите сумму бюджета в рублях отдельным сообщением (например: 6000).", "menu:budget"),
-            "threshold": ("Пришлите порог переключения A/B в рублях отдельным сообщением (например: 3500).", "menu:threshold"),
+            "threshold": ("Пришлите порог разделения на несколько корзин в рублях отдельным сообщением (например: 3500).", "menu:threshold"),
+            "diff": ("Пришлите разницу сумм для разделения корзин в рублях отдельным сообщением (например: 300).", "menu:diff"),
             "schedule": ("Пришлите дни и время отдельным сообщением (например: wed,sat 15:00).", "menu:triggers"),
             "manifest_boost": ("Напишите название продукта или бренда для повышенного приоритета отдельным сообщением.", "menu:manifest"),
             "manifest_forbid": ("Напишите название продукта или бренда, который не нужно брать, отдельным сообщением.", "menu:manifest"),
@@ -655,7 +720,7 @@ class GroceryBot:
         else:
             text, back = prompts.get(kind, ("Пришлите значение отдельным сообщением.", "menu:main"))
         kb = {"inline_keyboard": [[{"text": "Отмена", "callback_data": back}]]}
-        res = self._render(chat_id, text, kb, edit_message_id=None)
+        res = self._render(chat_id, text, kb, edit_message_id=None, is_menu=False)
         pmid = (res or {}).get("result", {}).get("message_id")
         self.setup_state[chat_id] = {"step": f"input:{kind}", "prompt_msg": pmid, "menu_msg": menu_message_id}
 
@@ -760,8 +825,8 @@ class GroceryBot:
         else:
             rows.append([{"text": "Войти в ВкусВилл", "callback_data": "acc:vk_login"}])
             rows.append([{"text": "Заменить ключи", "callback_data": "acc:vk_keys"}])
-        rows.append([{"text": "Как подключить", "callback_data": "acc:vk_help"},
-                     {"text": "Обновить", "callback_data": "acc:refresh"}])
+        rows.append([{"text": "Как подключить", "callback_data": "acc:vk_help"}])
+        rows.append([{"text": "Обновить", "callback_data": "acc:refresh"}])
         rows.append(self._back_row())
         return {"inline_keyboard": rows}
 
@@ -809,6 +874,7 @@ class GroceryBot:
             "(Redirect URI: https://157-228-141-19.nip.io/callback). "
             "client_id и client_secret придут на почту, которую вы указывали при регистрации.",
             kb,
+            is_menu=False,
         )
         mid = (res or {}).get("result", {}).get("message_id")
         self.setup_state[chat_id] = {"step": "client_id", "msg1": mid, "menu_msg": back_message_id}
@@ -830,6 +896,7 @@ class GroceryBot:
                 "Шаг 2 из 2. Пришлите client_secret отдельным сообщением.\n"
                 "Он находится в том же письме от ВкусВилла.",
                 kb,
+                is_menu=False,
             )
             st["msg2"] = (res or {}).get("result", {}).get("message_id")
             self.setup_state[chat_id] = st
@@ -879,6 +946,13 @@ class GroceryBot:
                 except ValueError:
                     pass
                 self.show_threshold(chat_id, edit_message_id=menu_mid)
+            elif kind == "diff":
+                try:
+                    p["balance_diff_threshold"] = float(value.replace(",", "."))
+                    self.save_profile(chat_id, p)
+                except ValueError:
+                    pass
+                self.show_diff(chat_id, edit_message_id=menu_mid)
             elif kind.startswith("balance:"):
                 sid = kind.split(":", 1)[1]
                 try:

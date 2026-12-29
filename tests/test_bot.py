@@ -53,7 +53,7 @@ def make_bot():
 def test_help():
     bot, api = make_bot()
     bot.cmd(1, {}, "/help")
-    assert api.sent and "кнопками" in api.sent[0][1]
+    assert api.sent and "Настройки" in api.sent[0][1]
 
 def test_sobiray_no_messages_silent():
     bot, api = make_bot()
@@ -84,7 +84,7 @@ def test_russian_aliases():
     bot.cmd(1, {}, "/настройки")
     assert api.sent
     bot.cmd(1, {}, "/профиль")
-    assert len(api.sent) >= 2
+    assert len(api.sent) + len(api.edited) >= 2
 
 def test_english_legacy_alias():
     bot, api = make_bot()

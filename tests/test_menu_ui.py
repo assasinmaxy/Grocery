@@ -35,10 +35,18 @@ def test_menu_no_emojis_and_no_slash_prompts_anywhere():
                 assert not re.search(r'[\U0001F300-\U0001FAFF\u2600-\u27BF]', btn["text"]), btn["text"]
 
 
-def test_every_submenu_has_back_button_and_returns_to_main():
+def test_every_submenu_has_back_button():
     bot, api, _, _ = _bot()
-    for action in ("stores", "priority", "budget", "threshold", "balance",
-                   "triggers", "questions", "manifest", "address", "accounts", "settings", "profile", "help"):
+    settings_submenus = ("stores", "priority", "budget", "threshold", "diff", "balance",
+                         "triggers", "questions", "manifest", "address")
+    for action in settings_submenus:
+        bot.handle_callback({"id": "c", "data": f"menu:{action}", "message": {"chat": {"id": 1}, "message_id": 10}})
+        kb = api.edited[-1][2]
+        backs = [b for row in kb["inline_keyboard"] for b in row if b["text"] == "Назад"]
+        assert backs, f"{action} submenu has no Back button"
+        bot.handle_callback({"id": "c2", "data": backs[0]["callback_data"], "message": {"chat": {"id": 1}, "message_id": 10}})
+        assert "Настройки чата" in api.edited[-1][1]
+    for action in ("accounts", "settings", "help"):
         bot.handle_callback({"id": "c", "data": f"menu:{action}", "message": {"chat": {"id": 1}, "message_id": 10}})
         kb = api.edited[-1][2]
         backs = [b for row in kb["inline_keyboard"] for b in row if b["text"] == "Назад"]
@@ -127,9 +135,59 @@ def test_cancel_prompt_cleans_up_bot_prompt():
     assert not bot.setup_state.get(1)
 
 
-def test_show_profile_masks_secrets():
+def test_show_profile_redirects_to_settings_without_secrets():
     bot, api, _, _ = _bot()
     bot.profile(1)["oauth"] = {"client_id": "CID", "client_secret": "SUPERSECRET", "tokens": {"access_token": "AT"}}
     bot.show_profile(1, edit_message_id=10)
     txt = api.edited[-1][1]
-    assert "SUPERSECRET" not in txt and "AT" not in txt and "CID" in txt
+    assert "SUPERSECRET" not in txt and "AT" not in txt and "Настройки чата" in txt
+
+
+def test_no_ab_abbreviation_and_no_commands_phrase():
+    bot, api, _, _ = _bot()
+    for action in ("main", "stores", "priority", "budget", "threshold", "diff", "balance",
+                   "triggers", "questions", "manifest", "address", "accounts", "settings", "help"):
+        bot.handle_callback({"id": "c", "data": f"menu:{action}", "message": {"chat": {"id": 1}, "message_id": 10}})
+    for txt in api.all_texts():
+        assert "A/B" not in txt and "a/b" not in txt.lower() and "а/б" not in txt.lower(), txt
+        assert "команды вводить не нужно" not in txt.lower(), txt
+
+
+def test_single_menu_message_on_refresh_and_not_modified():
+    bot, api, _, _ = _bot()
+    bot.show_menu(1)
+    assert len(api.sent) == 1
+    first_mid = bot._last_menu_msg[1]
+
+    # simulate Telegram returning "message is not modified" on refresh
+    def fake_call_json(method, payload):
+        api.callbacks.append((method, payload))
+        if method == "editMessageText":
+            return {"ok": False, "description": "Bad Request: message is not modified"}
+        return {"ok": True}
+    api.call_json = fake_call_json
+
+    bot.handle_callback({"id": "r", "data": "acc:refresh", "message": {"chat": {"id": 1}, "message_id": first_mid}})
+    # must NOT send a duplicate menu message
+    assert len(api.sent) == 1
+
+    # opening /menu again edits in place (still only 1 menu message)
+    bot.show_menu(1)
+    assert len(api.sent) == 1
+    assert bot._last_menu_msg[1] == first_mid
+
+
+def test_diff_setting_and_all_buttons_present():
+    bot, api, _, _ = _bot()
+    kb = bot.settings_keyboard(1)
+    labels = [b["text"] for row in kb["inline_keyboard"] for b in row]
+    for expected in ("Магазины", "Приоритет магазинов", "Бюджет", "Порог разделения корзин",
+                     "Разница для разделения", "Минимум корзины при разделении",
+                     "Расписание", "Уровень вопросов", "Манифест предпочтений", "Адрес доставки", "Назад"):
+        assert expected in labels, expected
+    # one button per row so text is never truncated on mobile
+    for row in kb["inline_keyboard"]:
+        assert len(row) == 1, row
+
+    bot.handle_callback({"id": "d", "data": "num:balance_diff_threshold:500", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["balance_diff_threshold"] == 500.0

@@ -135,7 +135,7 @@ def test_settings_info():
 def test_profile_cmd():
     bot, api, vv, ln = _bot_with({}, {})
     bot.cmd(1, {}, "/profile")
-    assert "chat_id" in api.sent[-1][1]
+    assert "Настройки чата" in api.all_texts()[-1]
 
 
 def test_handle_update_callback_store_toggle_off():

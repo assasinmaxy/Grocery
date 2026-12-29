@@ -120,10 +120,10 @@ def test_accounts_connect_vkusvill_and_lenta():
     assert "ключи не заданы" in api.sent[-1][1]
 
     bot.cmd(1, {}, "/accounts connect lenta")
-    assert "авторизация не требуется" in api.sent[-1][1].lower()
+    assert "авторизация не требуется" in api.all_texts()[-1].lower()
 
     bot.cmd(1, {}, "/accounts connect")
-    assert "Аккаунты магазинов" in api.sent[-1][1]
+    assert "Аккаунты магазинов" in api.all_texts()[-1]
 
 
 def test_preflight_sends_link_and_records():
@@ -183,7 +183,7 @@ def test_menu_command_and_keyboard():
     assert api.sent and api.sent[-1][0] == 1
     kb = bot.menu_keyboard(1)
     labels = [b["text"] for row in kb["inline_keyboard"] for b in row]
-    assert any("Собрать" in l for l in labels) and any("Магазины" in l for l in labels)
+    assert any("Собрать" in l for l in labels) and any("Настройки" in l for l in labels) and not any("Профиль" in l for l in labels)
 
 def test_menu_callback_actions():
     bot, api, _, _ = _bot()

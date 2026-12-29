@@ -161,10 +161,10 @@ def test_bot_oauth_code_command(monkeypatch, tmp_path):
         def __exit__(self, *a): return False
     monkeypatch.setattr("grocery.oauth.urllib.request.urlopen", lambda req, timeout=30: R())
     bot.cmd(1, {}, f"/accounts code https://157-228-141-19.nip.io/callback?code=abc&state={st['state']}")
-    assert "подключён" in api.sent[-1][1]
+    assert "подключён" in api.all_texts()[-1]
     assert bot.oauth.is_authorized(1)
     bot.cmd(1, {}, "/accounts")
-    assert "вход выполнен" in api.sent[-1][1] or "ключи сохранены" in api.sent[-1][1] or "ключи не заданы" in api.sent[-1][1]
+    assert "вход выполнен" in api.all_texts()[-1] or "ключи сохранены" in api.all_texts()[-1] or "ключи не заданы" in api.all_texts()[-1]
 
 
 def test_bot_oauth_code_empty_and_bad(tmp_path):
@@ -179,9 +179,9 @@ def test_bot_oauth_code_empty_and_bad(tmp_path):
     bot.oauth.get_state = lambda cid: (bot.profile(cid).get("oauth") or {})
     bot.oauth.set_state = lambda cid, st: bot.profile(cid).__setitem__("oauth", st)
     bot.cmd(1, {}, "/accounts code")
-    assert "Пришлите ссылку" in api.sent[-1][1]
+    assert any("Пришлите ссылку" in t for t in api.all_texts())
     bot.cmd(1, {}, "/accounts code badcode badstate")
-    assert "Не удалось завершить вход" in api.sent[-1][1]
+    assert any("Не удалось завершить вход" in t for t in api.all_texts())
 
 
 def test_apply_chat_token_used_in_run(tmp_path):
@@ -237,10 +237,11 @@ def test_bot_accounts_set_stores_secrets_in_chat_profile(tmp_path):
     assert p["oauth"]["client_id"] == "CID"
     assert p["oauth"]["client_secret"] == "CSECRET"
     assert "CID" in saved[-1] and "CSECRET" in saved[-1]   # secrets go into the chat profile file
-    assert "ключи сохранены" in api.sent[-1][1].lower()
+    assert "ключи сохранены" in api.all_texts()[-1].lower()
     # now connect works without env config
     bot.cmd(1, {}, "/accounts connect vkusvill")
-    assert "oauth2/auth" in api.markups[-1]["inline_keyboard"][0][0]["url"]
+    last_kb = api.edited[-1][2] if api.edited else api.markups[-1]
+    assert "oauth2/auth" in last_kb["inline_keyboard"][0][0]["url"]
 
 
 def test_bot_accounts_set_bad_args():
@@ -251,9 +252,9 @@ def test_bot_accounts_set_bad_args():
                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
                                 "lenta": SeqProvider("lenta", "Лента", {})})
     bot.cmd(1, {}, "/accounts set vkusvill onlyid")
-    assert "Аккаунты магазинов" in api.sent[-1][1]
+    assert "Аккаунты магазинов" in api.all_texts()[-1]
     bot.cmd(1, {}, "/accounts set unknown a b")
-    assert "Аккаунты магазинов" in api.sent[-1][1]
+    assert "Аккаунты магазинов" in api.all_texts()[-1]
 
 
 def test_bot_accounts_status_shows_secrets_line():
@@ -264,10 +265,10 @@ def test_bot_accounts_status_shows_secrets_line():
                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
                                 "lenta": SeqProvider("lenta", "Лента", {})})
     bot.cmd(1, {}, "/accounts")
-    assert "ключи не заданы" in api.sent[-1][1]
+    assert "ключи не заданы" in api.all_texts()[-1]
     bot.cmd(1, {}, "/accounts set vkusvill CID CS")
     bot.cmd(1, {}, "/accounts")
-    assert "ключи сохранены" in api.sent[-1][1]
+    assert "ключи сохранены" in api.all_texts()[-1]
 
 
 def test_secrets_survive_restart_via_chat_profile():
