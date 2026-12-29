@@ -50,6 +50,8 @@ def test_llm_parse_in_bot_and_warnings():
     llm = FakeLLM([
         json.dumps([{"name": "говядина", "qty": 1, "unit": "шт", "source_message_id": 1}]),
         json.dumps(["говядина"]),
+        json.dumps({}),
+        json.dumps({}),
         json.dumps({"ok": True, "replacements": []}),
         json.dumps({"ok": True, "replacements": []}),
         json.dumps(["ВкусВилл: использован аналог"]),
@@ -69,14 +71,16 @@ def test_simple_wish_does_not_call_llm():
     ln = SeqProvider("lenta", "Лента", {"говядина": [_prod(3, 1000)]})
     llm = FakeLLM([
         json.dumps(["говядина"]),
+        json.dumps({}),
+        json.dumps({}),
         json.dumps({"ok": True, "replacements": []}),
         json.dumps({"ok": True, "replacements": []}),
     ])
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api, llm=llm)
     bot.state.save_message(1, 1, "u", "говядина")
     bot.cmd(1, {}, "/collect")
-    # 1 batch expand + 1 review per store (2 stores)
-    assert bot.llm_calls == 3
+    # 1 batch expand + 1 batch choose per store (2) + 1 review per store (2)
+    assert bot.llm_calls == 5
 
 
 def test_preflight_two_chats_no_repeat_and_no_llm():

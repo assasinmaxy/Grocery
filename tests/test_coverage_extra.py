@@ -99,6 +99,8 @@ def test_followup_with_llm_intent():
     ln = SeqProvider("lenta", "Лента", {"говядина": [_prod(3, 1000)], "хлеб": [_prod(4, 50)]})
     llm = FakeLLM([
         json.dumps(["говядина"]),
+        json.dumps({}),
+        json.dumps({}),
         json.dumps({"ok": True, "replacements": []}),
         json.dumps({"ok": True, "replacements": []}),
         json.dumps({"intent": "add", "products": ["хлеб"], "note": ""}),
@@ -106,8 +108,8 @@ def test_followup_with_llm_intent():
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api, llm=llm)
     bot.state.save_message(1, 1, "u", "говядина")
     bot.cmd(1, {}, "/collect")
-    # 1 batch expand + 1 review per store (2 stores)
-    assert bot.llm_calls == 3
+    # 1 batch expand + 1 batch choose per store (2) + 1 review per store (2)
+    assert bot.llm_calls == 5
     # complex follow-up (>4 words / question) DOES invoke LLM classifier
     bot.handle_followup(1, "можешь докинуть ещё буханку к заказу?", {"message_id": 2})
     assert any("Добавляю" in t for _, t in api.sent)

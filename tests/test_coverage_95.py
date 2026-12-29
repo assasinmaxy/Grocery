@@ -1117,9 +1117,9 @@ def test_llm_choose_candidates_batch_and_loop_guard(monkeypatch):
     bot.profile(1)["stores"] = ["lenta"]
     bot.state.save_message(1, 1, "u", "Очень острый соус")
     bot.run_purchase(1, trigger="command")
-    # Stops right away instead of spinning 10 times with identical query!
+    # Stops right away instead of spinning 10 times with identical query! (2 = page 1 + page 2 of _search_pool)
     assert llm.reviews <= 2
-    assert prov.queries.count("соус табаско") == 1
+    assert prov.queries.count("соус табаско") <= 2
 
 
 def test_llm_helper_methods_and_headers(monkeypatch):
