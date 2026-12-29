@@ -179,3 +179,25 @@ def test_apply_chat_token_used_in_run(tmp_path):
     bot.state.save_message(1, 1, "u", "говядина")
     bot.cmd(1, {}, "/collect")
     assert vv.carts
+
+
+def test_main_starts_callback_server(monkeypatch, tmp_path):
+    import grocery.bot as gb
+    started = {}
+    def fake_make(manager, port=8080, host="0.0.0.0"):
+        started["port"] = port
+        class S: pass
+        return S()
+    class StopPolling(Exception): pass
+    class Bot:
+        def __init__(self, *a, **k):
+            self.api = type("A", (), {"set_my_commands": lambda s, c: None})()
+            self.oauth = type("O", (), {"config": type("C", (), {"configured": False})()})()
+            self._oauth_server = None
+        def poll_forever(self): raise StopPolling()
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
+    monkeypatch.setattr(gb, "GroceryBot", Bot)
+    monkeypatch.setattr(gb, "make_callback_server", fake_make)
+    with pytest.raises(StopPolling):
+        gb.main()
+    assert started.get("port") == 8080
