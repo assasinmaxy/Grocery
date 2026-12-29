@@ -106,7 +106,7 @@ def test_followup_with_llm_intent():
     # complex follow-up (>4 words / question) DOES invoke LLM classifier
     bot.handle_followup(1, "можешь докинуть ещё буханку к заказу?", {"message_id": 2})
     assert any("Добавляю" in t for _, t in api.sent)
-    assert len(llm.calls) >= 1
+    assert llm.answers == []
 
 
 def test_llm_parse_falls_back_on_error():
