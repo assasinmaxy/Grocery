@@ -44,7 +44,7 @@ class LLMClient:
 
     @staticmethod
     def _json(text: str):
-        """Extract a JSON object/array from an LLM answer (handles ```json fences)."""
+        """Extract a JSON object/array from an LLM answer (handles ```json fences & wrappers)."""
         s = (text or "").strip()
         s = re.sub(r"^```(?:json)?\s*", "", s)
         s = re.sub(r"\s*```$", "", s)
@@ -52,6 +52,14 @@ class LLMClient:
             return json.loads(s)
         except Exception:
             pass
+        # Try regex extraction of JSON array or object
+        for pat in (r"(\[[\s\S]*\])", r"(\{[\s\S]*\})"):
+            m = re.search(pat, s)
+            if m:
+                try:
+                    return json.loads(m.group(1))
+                except Exception:
+                    pass
         for ch in ("{", "["):
             i = s.find(ch)
             if i != -1:
@@ -60,7 +68,7 @@ class LLMClient:
                         return json.loads(s[i:j])
                     except Exception:
                         continue
-        raise LLMError("LLM did not return valid JSON")
+        raise LLMError(f"LLM did not return valid JSON: {s[:200]}")
 
     # ---------- 1) batch parse wishes ----------
     def parse_wishes(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -158,10 +166,15 @@ class LLMClient:
         raw = self.chat([
             {"role": "system", "content": sys},
             {"role": "user", "content": json.dumps({"wishes": wishes}, ensure_ascii=False)},
-        ])
+        ], max_tokens=2000)
         data = self._json(raw)
+        if isinstance(data, dict):
+            for k in ("queries", "items", "result", "wishes"):
+                if isinstance(data.get(k), list):
+                    data = data[k]
+                    break
         if not isinstance(data, list) or len(data) != len(wishes):
-            raise LLMError("expand_queries: expected array of same length")
+            raise LLMError(f"expand_queries: expected array of len {len(wishes)}, got {type(data).__name__}")
         return [str(x).strip() or wishes[i] for i, x in enumerate(data)]
 
     # ---------- 7) iterative post-build cart review (fresh context) ----------
