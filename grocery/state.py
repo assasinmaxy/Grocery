@@ -22,9 +22,18 @@ class State:
         c.execute("""CREATE TABLE IF NOT EXISTS questions(
             id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, run_id INTEGER, position TEXT,
             level TEXT, text TEXT, answer TEXT, ts REAL)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS preflights(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, ts REAL,
+            run_date TEXT, product_id TEXT, name TEXT, result TEXT)""")
+        # migrate existing preflights table if run_date column missing
+        cols = {r[1] for r in c.execute("PRAGMA table_info(preflights)").fetchall()}
+        if "run_date" not in cols:
+            c.execute("ALTER TABLE preflights ADD COLUMN run_date TEXT")
         c.commit()
 
     def save_message(self, chat_id: int, message_id: int, author: str, text: str, edited=False, deleted=False):
+        if not (text or "").strip() and not deleted:
+            return
         self.conn.execute("""INSERT INTO messages(chat_id,message_id,author,text,ts,edited,deleted)
             VALUES(?,?,?,?,?,?,?) ON CONFLICT(chat_id,message_id) DO UPDATE SET
             author=excluded.author, text=excluded.text, edited=excluded.edited, deleted=excluded.deleted""",
@@ -32,7 +41,7 @@ class State:
         self.conn.commit()
 
     def get_messages(self, chat_id: int, since_ts: Optional[float] = None) -> List[Dict]:
-        q = "SELECT * FROM messages WHERE chat_id=? AND deleted=0"
+        q = "SELECT * FROM messages WHERE chat_id=? AND deleted=0 AND TRIM(COALESCE(text, '')) != ''"
         args = [chat_id]
         if since_ts is not None:
             q += " AND ts>=?"
@@ -44,13 +53,19 @@ class State:
         self.conn.execute("UPDATE messages SET deleted=1 WHERE chat_id=?", (chat_id,))
         self.conn.commit()
 
-    def add_preflight(self, chat_id: int, product_id: str, name, result: str):
-        self.conn.execute("""CREATE TABLE IF NOT EXISTS preflights(
-            id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, ts REAL,
-            product_id TEXT, name TEXT, result TEXT)""")
-        self.conn.execute("INSERT INTO preflights(chat_id,ts,product_id,name,result) VALUES(?,?,?,?,?)",
-                          (chat_id, time.time(), product_id, name, result))
+    def add_preflight(self, chat_id: int, product_id: str, name, result: str, run_date: str = ""):
+        self.conn.execute(
+            "INSERT INTO preflights(chat_id,ts,run_date,product_id,name,result) VALUES(?,?,?,?,?,?)",
+            (chat_id, time.time(), run_date, product_id, name, result),
+        )
         self.conn.commit()
+
+    def has_preflight(self, chat_id: int, run_date: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM preflights WHERE chat_id=? AND run_date=? LIMIT 1",
+            (chat_id, run_date),
+        ).fetchone()
+        return row is not None
 
     def chat_ids(self):
         rows = self.conn.execute("SELECT DISTINCT chat_id FROM messages UNION SELECT DISTINCT chat_id FROM runs").fetchall()

@@ -97,14 +97,16 @@ def test_followup_with_llm_intent():
     api = FakeAPI()
     vv = SeqProvider("vkusvill", "ВкусВилл", {"говядина": [_prod(1, 1000)], "хлеб": [_prod(2, 50)]})
     ln = SeqProvider("lenta", "Лента", {"говядина": [_prod(3, 1000)], "хлеб": [_prod(4, 50)]})
-    llm = FakeLLM([json.dumps([{"name": "говядина", "qty": 1, "unit": "шт", "source_message_id": 1}]),
-                   json.dumps([]),
-                   json.dumps({"intent": "add", "products": ["хлеб"], "note": ""})])
+    llm = FakeLLM([json.dumps({"intent": "add", "products": ["хлеб"], "note": ""})])
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api, llm=llm)
     bot.state.save_message(1, 1, "u", "говядина")
     bot.cmd(1, {}, "/collect")
-    bot.handle_followup(1, "и ещё кое-что", {"message_id": 2})
+    # simple wish "говядина" must NOT call LLM
+    assert bot.llm_calls == 0
+    # complex follow-up (>4 words / question) DOES invoke LLM classifier
+    bot.handle_followup(1, "можешь докинуть ещё буханку к заказу?", {"message_id": 2})
     assert any("Добавляю" in t for _, t in api.sent)
+    assert len(llm.calls) >= 1
 
 
 def test_llm_parse_falls_back_on_error():

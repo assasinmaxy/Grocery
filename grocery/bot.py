@@ -6,7 +6,7 @@ from typing import Dict, List, Optional
 
 from .telegram_api import TelegramAPI
 from .profile import new_profile, to_yaml, from_yaml
-from .parsing import parse_messages
+from .parsing import parse_messages, dedupe_wishes
 from .rating import rating_score
 from .balance import threshold_choice, find_plan
 from .state import State
@@ -68,6 +68,8 @@ class GroceryBot:
         self.pending: Dict[int, dict] = {}
         self.last_cart: Dict[int, dict] = {}
         self.setup_state: Dict[int, dict] = {}
+        self._last_sched: Dict[int, str] = {}
+        self._last_preflight: Dict[int, str] = {}
 
     # ---------- profile ----------
     def profile(self, chat_id: int) -> dict:
@@ -124,6 +126,8 @@ class GroceryBot:
         msg = upd.get("message") or upd.get("edited_message")
         if not msg:
             return
+        if (msg.get("from") or {}).get("is_bot"):
+            return
         chat = msg.get("chat", {})
         chat_id = chat.get("id")
         text = msg.get("text") or msg.get("caption") or ""
@@ -131,7 +135,7 @@ class GroceryBot:
         author = (msg.get("from") or {}).get("username") or str((msg.get("from") or {}).get("id"))
         in_setup = bool(self.setup_state.get(chat_id))
         if chat.get("type") in ("group", "supergroup") and not in_setup:
-            if not text.startswith("/"):
+            if not text.startswith("/") and text.strip():
                 if not is_edit:
                     self.state.save_message(chat_id, msg["message_id"], author, text)
                 else:
@@ -163,14 +167,17 @@ class GroceryBot:
         elif any(k in low for k in ("убери", "удал", "замени", "измени", "поменяй")):
             intent = "refine"
         elif self.llm:
-            try:
-                self.llm_calls += 1
-                cls = self.llm.classify_followup(text, True, [w.get("name") for w in lc["wishes"]])
-                intent = cls.get("intent")
-                if cls.get("products"):
-                    text = ", ".join(cls["products"])
-            except Exception:
-                traceback.print_exc()
+            from .parsing import parse_wish
+            pw = parse_wish(text)
+            if pw.unclear or len(text.split()) > 4 or "?" in text:
+                try:
+                    self.llm_calls += 1
+                    cls = self.llm.classify_followup(text, True, [w.get("name") for w in lc["wishes"]])
+                    intent = cls.get("intent")
+                    if cls.get("products"):
+                        text = ", ".join(cls["products"])
+                except Exception:
+                    traceback.print_exc()
         if intent in (None, "question"):
             intent = "new_list"
         if intent == "add":
@@ -1045,9 +1052,28 @@ class GroceryBot:
         msgs = self.state.get_messages(chat_id)
         if not msgs:
             return  # no messages — silence
-        wishes = self._llm_parse(msgs)
-        if not wishes:
-            wishes = parse_messages(msgs)
+        det_wishes = parse_messages(msgs)
+        complex_msgs = [
+            m for m in msgs
+            if len((m.get("text") or "").split()) > 5 or "?" in (m.get("text") or "")
+        ]
+        unclear_ids = {w.source_message_id for w in det_wishes if w.unclear}
+        need_llm_msgs = [
+            m for m in msgs
+            if m.get("message_id") in unclear_ids or m in complex_msgs
+        ]
+        used_llm_parse = False
+        if need_llm_msgs and self.llm:
+            llm_wishes = self._llm_parse(need_llm_msgs)
+            if llm_wishes:
+                used_llm_parse = True
+                llm_ids = {m.get("message_id") for m in need_llm_msgs}
+                clean_det = [w for w in det_wishes if w.source_message_id not in llm_ids and not w.unclear]
+                wishes = dedupe_wishes(clean_det + llm_wishes)
+            else:
+                wishes = [w for w in det_wishes if not w.unclear]
+        else:
+            wishes = [w for w in det_wishes if not w.unclear]
         if not wishes:
             return
         stores = p["stores"]
@@ -1103,7 +1129,7 @@ class GroceryBot:
                     r1 = ordered[1].get("rating") or {}
                     s0 = rating_score(r0.get("average"), r0.get("count")) or 0
                     s1 = rating_score(r1.get("average"), r1.get("count")) or 0
-                    if abs(s0 - s1) < 0.05:
+                    if s0 > 0 and s1 > 0 and abs(s0 - s1) < 0.05 and self.llm_calls < 5:
                         try:
                             self.llm_calls += 1
                             idx = self.llm.choose_candidate(w.name, ordered[:5])
@@ -1122,7 +1148,12 @@ class GroceryBot:
                 picks[sid] = items
             missing[sid] = miss
 
-        if self.llm and self.llm_calls <= 20 and picks:
+        need_cart_check = (
+            used_llm_parse
+            or any(bool(v) for v in missing.values())
+            or sum(totals.values()) > float(p.get("budget") or 5000)
+        )
+        if self.llm and self.llm_calls <= 20 and picks and need_cart_check:
             try:
                 self.llm_calls += 1
                 all_items = [{"name": it.get("name"), "store": sid} for sid, its in picks.items() for it in its]
@@ -1307,23 +1338,33 @@ class GroceryBot:
         self.state.add_run(chat_id, trigger, "done", mode, total, [l[1] for l in links], warnings)
 
     # ---------- main loop ----------
-    def check_schedule(self, now: Optional[datetime] = None):
+    def _now_for_chat(self, p: dict, now: Optional[datetime] = None) -> datetime:
+        if now is not None:
+            return now
         from datetime import datetime as dt
-        now = now or dt.now()
-        day = now.strftime("%a").lower()[:3]
-        hm = now.strftime("%H:%M")
+        tz_name = p.get("timezone") or "Europe/Moscow"
+        try:
+            from zoneinfo import ZoneInfo
+            return dt.now(ZoneInfo(tz_name)).replace(tzinfo=None)
+        except Exception:
+            return dt.now()
+
+    def check_schedule(self, now: Optional[datetime] = None):
         chat_ids = set(self.profiles.keys()) | set(self.state.chat_ids())
         for chat_id in chat_ids:
             p = self.profile(chat_id)
+            cnow = self._now_for_chat(p, now)
+            day = cnow.strftime("%a").lower()[:3]
+            hm = cnow.strftime("%H:%M")
             sch = p.get("schedule") or {}
             if day in (sch.get("days") or []) and sch.get("time") == hm:
-                key = f"{chat_id}:{now.date()}:{hm}"
-                if getattr(self, "_last_sched", None) == key:
+                key = f"{cnow.date()}:{hm}"
+                if self._last_sched.get(chat_id) == key:
                     continue
-                self._last_sched = key
+                self._last_sched[chat_id] = key
                 self.run_purchase(chat_id, trigger="schedule")
 
-    def run_preflight(self, chat_id: int, now: Optional[datetime] = None):
+    def run_preflight(self, chat_id: int, now: Optional[datetime] = None, run_date: str = ""):
         """24h before scheduled run: try to make the most expensive VV product 'favorite'."""
         p = self.profile(chat_id)
         pre = p.get("loved_product_preflight") or {}
@@ -1332,9 +1373,11 @@ class GroceryBot:
         msgs = self.state.get_messages(chat_id)
         if not msgs:
             return None  # silence
-        wishes = self._llm_parse(msgs) or parse_messages(msgs)
+        wishes = [w for w in parse_messages(msgs) if not w.unclear]
         prov = self.providers.get("vkusvill")
         if not prov or not wishes:
+            if run_date:
+                self.state.add_preflight(chat_id, "", None, "no_wishes", run_date=run_date)
             return None
         best, best_cost = None, -1.0
         for w in wishes:
@@ -1349,12 +1392,14 @@ class GroceryBot:
             if cost > best_cost:
                 best, best_cost = top, cost
         if not best:
+            if run_date:
+                self.state.add_preflight(chat_id, "", None, "not_found", run_date=run_date)
             return None
         # API has no 'set favorite' tool (checked 2026-12-29) -> ask in chat with a link
         url = best.get("url") or ""
         text = f"Самый дорогой товар в предполагаемой корзине ВкусВилла: {best.get('name')}. Назначьте его любимым: {url}"
         self.send(chat_id, text)
-        self.state.add_preflight(chat_id, str(best.get("id")), best.get("name"), "link_sent")
+        self.state.add_preflight(chat_id, str(best.get("id")), best.get("name"), "link_sent", run_date=run_date)
         return text
 
     def schedule_retry(self, chat_id: int, delay_seconds: int):
@@ -1372,9 +1417,9 @@ class GroceryBot:
     def check_preflight(self, now: Optional[datetime] = None):
         """Fire preflight when the next scheduled run is <= hours_before away."""
         from datetime import timedelta
-        now = now or datetime.now()
         for chat_id in set(self.profiles.keys()) | set(self.state.chat_ids()):
             p = self.profile(chat_id)
+            cnow = self._now_for_chat(p, now)
             sch = p.get("schedule") or {}
             days = set(sch.get("days") or [])
             hm = sch.get("time") or "14:30"
@@ -1386,16 +1431,16 @@ class GroceryBot:
                 continue
             hours = int((p.get("loved_product_preflight") or {}).get("hours_before", 24))
             for delta_days in range(0, 8):
-                d = now + timedelta(days=delta_days)
+                d = cnow + timedelta(days=delta_days)
                 if d.strftime("%a").lower()[:3] in days:
                     run_at = d.replace(hour=hh, minute=mm, second=0, microsecond=0)
-                    diff = (run_at - now).total_seconds() / 3600.0
+                    diff = (run_at - cnow).total_seconds() / 3600.0
                     if 0 <= diff <= hours:
-                        key = f"{chat_id}:{run_at.date()}"
-                        if getattr(self, "_last_preflight", None) == key:
-                            continue
-                        self._last_preflight = key
-                        self.run_preflight(chat_id, now)
+                        run_date = str(run_at.date())
+                        if self._last_preflight.get(chat_id) == run_date or self.state.has_preflight(chat_id, run_date):
+                            break
+                        self._last_preflight[chat_id] = run_date
+                        self.run_preflight(chat_id, cnow, run_date=run_date)
                     break
 
     def poll_forever(self):
