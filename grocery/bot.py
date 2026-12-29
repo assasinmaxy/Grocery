@@ -13,6 +13,7 @@ from .state import State
 from .stores.vkusvill import VkusVillProvider
 from .stores.lenta import LentaProvider
 from .llm import LLMClient, LLMError
+from .oauth import OAuthConfig, OAuthManager, make_callback_server, DEFAULT_CALLBACK_PORT
 
 # Telegram bot command names are limited to [a-z0-9_] (Latin). Use Russian
 # transliteration so the "/" menu looks Russian; Russian-typed aliases work too.
@@ -72,6 +73,8 @@ class GroceryBot:
         self.profiles: Dict[int, dict] = {}
         self.providers = providers or {"vkusvill": VkusVillProvider(), "lenta": LentaProvider()}
         self.llm: Optional[LLMClient] = llm if llm is not None else (LLMClient() if os.environ.get("LLM_API_KEY") else None)
+        self.oauth = OAuthManager(OAuthConfig())
+        self._oauth_server = None
         self.llm_calls = 0
         self._offset = None
         self._me = None
@@ -462,9 +465,31 @@ class GroceryBot:
             self.send(chat_id, self.accounts_help_text())
             return
 
+        if parts and parts[0] in ("code", "код"):
+            raw = (arg or "").strip()
+            raw = raw.split(None, 1)[1] if " " in raw else ""
+            res = self._oauth_accept_code(chat_id, raw)
+            self.send(chat_id, res)
+            return
+
         if parts and parts[0] in ("connect", "подключить"):
             store = parts[1] if len(parts) > 1 else ""
             if store in ("vkusvill", "вкусвилл", "вв", "vv"):
+                if self.oauth.config.configured:
+                    try:
+                        started = self.oauth.start_auth(chat_id)
+                        self.send(
+                            chat_id,
+                            "ВкусВилл — вход по OAuth:\n"
+                            "1. Откройте ссылку и войдите в аккаунт ВкусВилл (подтвердите доступ).\n"
+                            "2. После входа откроется страница «Готово» — вернитесь в чат.\n\n"
+                            f"{started['url']}\n\n"
+                            "Ссылка действует несколько минут и только для этого чата. "
+                            "Если открыть её не в том аккаунте — просто повторите /accounts connect vkusvill.",
+                        )
+                    except Exception as e:
+                        self.send(chat_id, f"Не удалось начать OAuth-вход: {e}")
+                    return
                 if acc.get("vkusvill"):
                     self.send(chat_id, "ВкусВилл: аккаунт уже отмечен как подключённый. Статус: /accounts")
                 else:
@@ -480,9 +505,11 @@ class GroceryBot:
                         "• персональный каталог и скидки\n\n"
                         "Как подключить (шаги):\n"
                         "1. Зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/\n"
-                        "2. На почту придут client_id, client_secret, redirect_uri, scope\n"
-                        "3. В личном кабинете ВкусВилл укажите адрес доставки\n"
-                        "4. Не отправляйте секреты в общий чат — передайте их владельцу бота для записи в конфиг сервера\n\n"
+                        "2. В поле Redirect URI впишите адрес нашего сервера: http://157.228.141.19:8080/callback "
+                        "(или свой домен, если он есть).\n"
+                        "3. На почту придут client_id, client_secret, redirect_uri, scope\n"
+                        "4. В личном кабинете ВкусВилл укажите адрес доставки\n"
+                        "5. Не отправляйте секреты в общий чат — передайте их владельцу бота для записи в конфиг сервера\n\n"
                         "Подробная справка: /accounts help",
                     )
                 return
@@ -518,6 +545,8 @@ class GroceryBot:
         lines = ["Статус аккаунтов магазинов:"]
         for sid, prov in self.providers.items():
             status = prov.check_auth() if hasattr(prov, "check_auth") else {"authorized": False}
+            if sid == "vkusvill":
+                status = {"authorized": self.oauth.is_authorized(chat_id)}
             has = bool(acc.get(sid))
             if sid == "lenta" and status.get("anonymous"):
                 lines.append(f"• {prov.name}: авторизация не нужна (работает анонимно)")
@@ -535,6 +564,25 @@ class GroceryBot:
         ]
         self.send(chat_id, "\n".join(lines))
 
+    def _oauth_accept_code(self, chat_id: int, raw: str) -> str:
+        """Fallback for OAuth: accept either the whole redirect URL or 'code state' pair."""
+        import urllib.parse as up
+        raw = (raw or "").strip()
+        if not raw:
+            return ("Пришлите ссылку целиком после входа: /accounts code <полный URL из адресной строки> "
+                    "или /accounts code <code> <state>")
+        if raw.startswith("http"):
+            q = {k: v[0] for k, v in up.parse_qs(up.urlparse(raw).query).items()}
+            code, state = q.get("code", ""), q.get("state", "")
+        else:
+            toks = raw.split()
+            code = toks[0] if toks else ""
+            state = toks[1] if len(toks) > 1 else ""
+        res = self.oauth.handle_callback({"code": code, "state": state})
+        if res.get("ok"):
+            return "Аккаунт ВкусВилл подключён. Проверить: /accounts"
+        return f"Не удалось завершить вход: {res.get('error')}. Попробуйте /accounts connect vkusvill заново."
+
     def accounts_help_text(self) -> str:
         return (
             "Как настроить авторизацию в магазинах:\n\n"
@@ -542,10 +590,17 @@ class GroceryBot:
             "• Без авторизации уже работают поиск товаров и создание ссылки на корзину.\n"
             "• OAuth 2.0 + PKCE нужен для точного наличия по адресу и персонального каталога/скидок.\n"
             "• Шаг 1: зарегистрируйте OAuth-клиент на https://vkusvill.ru/oauth/registration/\n"
-            "• Шаг 2: получите на почту client_id, client_secret, redirect_uri и scope\n"
-            "• Шаг 3: задайте адрес доставки в личном кабинете ВкусВилл\n"
-            "• Шаг 4: не присылайте секреты в общий чат — передайте их владельцу бота для добавления в конфиг сервера\n"
-            "• Автоматический OAuth-вход прямо в чате пока не включён.\n\n"
+            "• Шаг 2 (Redirect URI): впишите адрес, куда ВкусВилл вернёт вас после входа — "
+            "это callback нашего бота: http://157.228.141.19:8080/callback. "
+            "Если есть свой домен с HTTPS — можно указать https://<домен>/callback. "
+            "Если публичного адреса нет — поставьте галочку «У моего сервиса нет публичного URI» "
+            "и укажите http://localhost:8080/callback.\n"
+            "• Шаг 3: получите на почту client_id, client_secret, redirect_uri и scope\n"
+            "• Шаг 4: задайте адрес доставки в личном кабинете ВкусВилл\n"
+            "• Шаг 5: не присылайте секреты в общий чат — передайте их владельцу бота для добавления в конфиг сервера "
+            "(client_id, client_secret и redirect_uri в /etc/grocery/grocery.env: VKUSVILL_CLIENT_ID, "
+            "VKUSVILL_CLIENT_SECRET, VKUSVILL_REDIRECT_URI)\n"
+            "• Шаг 6: после этого /accounts connect vkusvill пришлёт персональную ссылку для входа.\n\n"
             "Лента:\n"
             "• Авторизация не требуется: поиск, остатки, рейтинг и создание корзины работают анонимно.\n"
             "• Токен mct_... нужен только для чтения профиля (для закупок не требуется).\n\n"
@@ -553,6 +608,8 @@ class GroceryBot:
             "• /accounts — проверить статус\n"
             "• /accounts connect vkusvill — открыть инструкцию для ВкусВилла\n"
             "• /accounts connect lenta — проверить требования Ленты\n"
+            "• /accounts code <URL> — если браузер не открыл страницу «Готово», скопируйте адрес из адресной строки "
+            "после входа и пришлите его этой командой\n"
             "• /accounts help — показать эту справку"
         )
 
@@ -660,7 +717,18 @@ class GroceryBot:
             traceback.print_exc()
             return None
 
+    def _apply_chat_token(self, chat_id: int):
+        """Use the chat's VV OAuth token (if connected) for this run."""
+        prov = self.providers.get("vkusvill")
+        if not prov or not hasattr(prov, "set_token"):
+            return
+        tok = self.oauth.load_tokens(chat_id)
+        token = tok.get("access_token") if tok else None
+        if token:
+            prov.set_token(token)
+
     def run_purchase(self, chat_id: int, trigger: str = "command"):
+        self._apply_chat_token(chat_id)
         self.llm_calls = 0
         llm_warnings: List[str] = []
         p = self.profile(chat_id)
@@ -1053,6 +1121,14 @@ def main():
         sys.exit(2)
     bot = GroceryBot(token, db_path=os.environ.get("GROCERY_DB", "grocery.sqlite"))
     bot.api.set_my_commands([{"command": c, "description": d} for c, d in COMMANDS])
+    # optional OAuth callback listener (only if OAuth client is configured)
+    if bot.oauth.config.configured:
+        port = int(os.environ.get("VKUSVILL_CALLBACK_PORT", str(DEFAULT_CALLBACK_PORT)))
+        try:
+            bot._oauth_server = make_callback_server(bot.oauth, port=port)
+            print(f"OAuth callback listening on 0.0.0.0:{port}/callback", flush=True)
+        except Exception as e:
+            print(f"OAuth callback server failed: {e}", file=sys.stderr, flush=True)
     bot.poll_forever()
 
 if __name__ == "__main__":

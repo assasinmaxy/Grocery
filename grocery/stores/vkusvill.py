@@ -36,5 +36,10 @@ class VkusVillProvider(StoreProvider):
         data = res.get("data", res) if isinstance(res, dict) else {}
         return {"url": data.get("url") or data.get("link") or data.get("cart_url"), "raw": res}
 
+    def set_token(self, token: Optional[str]):
+        self.token = token
+        if token:
+            self.client.headers["Authorization"] = f"Bearer {token}"
+
     def check_auth(self) -> Dict[str, Any]:
         return {"authorized": bool(self.token), "account": None}
