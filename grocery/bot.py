@@ -21,6 +21,7 @@ class AuthError(RuntimeError):
 
 
 COMMANDS = [
+    ("menu", "Меню — кнопки"),
     ("sobiray", "Собрать корзины сейчас"),
     ("nastroyki", "Настройки чата"),
     ("magaziny", "Магазины для закупки"),
@@ -40,6 +41,8 @@ COMMANDS = [
 
 # Russian-typed aliases and legacy English names -> canonical command
 ALIASES = {
+    "меню": "menu",
+    "sobiray": "sobiray",
     "собирай": "sobiray",
     "настройки": "nastroyki",
     "магазины": "magaziny",
@@ -222,6 +225,8 @@ class GroceryBot:
         arg = " ".join(parts[1:]).strip()
         if cmd in ("start", "pomoshch"):
             self.send(chat_id, self.help_text())
+        elif cmd == "menu":
+            self.show_menu(chat_id, msg)
         elif cmd == "profil":
             self.send(chat_id, "```\n" + to_yaml(self.profile(chat_id))[:3500] + "\n```")
         elif cmd == "sobiray":
@@ -258,6 +263,34 @@ class GroceryBot:
     def send(self, chat_id: int, text: str, **kwargs):
         return self.api.send_message(chat_id, text, **kwargs)
 
+    def menu_keyboard(self, chat_id: int):
+        p = self.profile(chat_id)
+        rows = [
+            [{"text": "🛒 Собрать сейчас", "callback_data": "menu:sobiray"}],
+            [{"text": "🏬 Магазины", "callback_data": "menu:magaziny"},
+             {"text": "⚖️ Приоритет магазинов", "callback_data": "menu:prioritet"}],
+            [{"text": "💰 Бюджет", "callback_data": "menu:byudzhet"},
+             {"text": "🎯 Порог A/B", "callback_data": "menu:porog"}],
+            [{"text": "📏 Порог балансировки", "callback_data": "menu:balans"}],
+            [{"text": "⏰ Расписание", "callback_data": "menu:triggery"},
+             {"text": "❓ Вопросы", "callback_data": "menu:voprosy"}],
+            [{"text": "📋 Манифест предпочтений", "callback_data": "menu:manifest"}],
+            [{"text": "📍 Адрес", "callback_data": "menu:adres"},
+             {"text": "👤 Аккаунты", "callback_data": "menu:accounts"}],
+            [{"text": "♻️ Сбросить список", "callback_data": "menu:sbros"},
+             {"text": "📄 Профиль", "callback_data": "menu:profil"}],
+            [{"text": "❔ Справка", "callback_data": "menu:pomoshch"}],
+        ]
+        return {"inline_keyboard": rows}
+
+    def show_menu(self, chat_id: int, msg: dict | None = None):
+        p = self.profile(chat_id)
+        text = ("Меню Grocery\n"
+                f"Магазины: {', '.join(p['stores'])}\n"
+                f"Бюджет: {p['budget']} ₽  Порог A/B: {p['switch_threshold']} ₽\n"
+                "Выберите раздел:")
+        return self.send(chat_id, text, reply_markup=self.menu_keyboard(chat_id))
+
     def help_text(self) -> str:
         lines = ["Я собираю продукты в ВкусВилле и Ленте по вашим сообщениям.",
                  "Пишите по одному продукту в сообщении, например: «говядина».",
@@ -293,6 +326,40 @@ class GroceryBot:
     def handle_callback(self, cq: dict):
         data = cq.get("data", "")
         chat_id = cq["message"]["chat"]["id"]
+        if data.startswith("menu:"):
+            action = data.split(":", 1)[1]
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            if action == "sobiray":
+                self.run_purchase(chat_id, trigger="command")
+            elif action == "magaziny":
+                self.cmd_stores(chat_id, "")
+            elif action == "prioritet":
+                self.cmd_priority(chat_id, "")
+            elif action == "byudzhet":
+                self.send(chat_id, f"Бюджет: {self.profile(chat_id)['budget']} ₽. Изменить: /byudzhet 7000")
+            elif action == "porog":
+                self.send(chat_id, f"Порог A/B: {self.profile(chat_id)['switch_threshold']} ₽. Изменить: /porog 3500")
+            elif action == "balans":
+                self.cmd_balance(chat_id, "")
+            elif action == "triggery":
+                self.cmd_triggers(chat_id, "show")
+            elif action == "voprosy":
+                self.send(chat_id, f"Уровень вопросов: {self.profile(chat_id)['question_level']}. "
+                                   "Изменить: /voprosy all | important | critical")
+            elif action == "manifest":
+                self.cmd_manifest(chat_id, "")
+            elif action == "adres":
+                self.send(chat_id, f"Адрес: {self.profile(chat_id).get('address') or '—'}. Изменить: /adres Москва, ул. …")
+            elif action == "accounts":
+                self.cmd_accounts(chat_id, "")
+            elif action == "sbros":
+                self.state.clear_messages(chat_id)
+                self.send(chat_id, "Список продуктов сброшен. Со старой корзиной больше не работаем.")
+            elif action == "profil":
+                self.send(chat_id, "```\n" + to_yaml(self.profile(chat_id))[:3500] + "\n```")
+            elif action == "pomoshch":
+                self.send(chat_id, self.help_text())
+            return
         if data.startswith("choose:"):
             sid = data.split(":", 1)[1]
             pend = self.pending.pop(chat_id, None)

@@ -153,3 +153,33 @@ def test_mode_b_exclusion_warning_when_threshold_unreachable():
     bot.cmd(1, {}, "/sobiray")
     txt = api.sent[-1][1]
     assert "исключён" in txt or "корзина" in txt.lower()
+
+
+def test_menu_command_and_keyboard():
+    bot, api, _, _ = _bot()
+    bot.cmd(1, {}, "/меню")
+    assert api.sent and api.sent[-1][0] == 1
+    kb = bot.menu_keyboard(1)
+    labels = [b["text"] for row in kb["inline_keyboard"] for b in row]
+    assert any("Собрать" in l for l in labels) and any("Магазины" in l for l in labels)
+
+def test_menu_callback_actions():
+    bot, api, _, _ = _bot()
+    for act in ["byudzhet", "porog", "voprosy", "adres", "accounts", "profil", "pomoshch", "manifest", "balans", "triggery"]:
+        n = len(api.sent)
+        bot.handle_callback({"id": "c", "data": f"menu:{act}", "message": {"chat": {"id": 1}, "message_id": 2}})
+        assert len(api.sent) > n, act
+
+def test_menu_callback_sbros_and_sobiray():
+    vv = SeqProvider("vkusvill", "ВкусВилл", {"говядина": [_prod(1, 1000)]})
+    bot, api, _, _ = _bot(vv)
+    bot.state.save_message(1, 1, "u", "говядина")
+    bot.handle_callback({"id": "c", "data": "menu:sobiray", "message": {"chat": {"id": 1}, "message_id": 2}})
+    assert api.sent
+    bot.handle_callback({"id": "c", "data": "menu:sbros", "message": {"chat": {"id": 1}, "message_id": 2}})
+    assert bot.state.get_messages(1) == []
+
+def test_menu_magaziny_callback_shows_keyboard():
+    bot, api, _, _ = _bot()
+    bot.handle_callback({"id": "c", "data": "menu:magaziny", "message": {"chat": {"id": 1}, "message_id": 2}})
+    assert "Магазины" in api.sent[-1][1]
