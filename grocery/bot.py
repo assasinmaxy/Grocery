@@ -1,0 +1,433 @@
+"""Grocery Telegram bot — MVP skeleton per TZ v0.7.1."""
+from __future__ import annotations
+import os, sys, json, time, traceback
+from datetime import datetime
+from typing import Dict, List, Optional
+
+from .telegram_api import TelegramAPI
+from .profile import new_profile, to_yaml, from_yaml
+from .parsing import parse_messages
+from .rating import rating_score
+from .balance import threshold_choice, find_plan
+from .state import State
+from .stores.vkusvill import VkusVillProvider
+from .stores.lenta import LentaProvider
+
+COMMANDS = [
+    ("sobiray", "Собрать корзины сейчас"),
+    ("settings", "Настройки чата"),
+    ("stores", "Магазины для закупки"),
+    ("address", "Адрес доставки"),
+    ("triggers", "Триггеры запуска"),
+    ("budget", "Бюджет"),
+    ("threshold", "Порог режима A/B"),
+    ("balance", "Порог балансировки по магазинам"),
+    ("priority", "Приоритет магазинов"),
+    ("questions", "Уровень уточняющих вопросов"),
+    ("manifest", "Манифест предпочтений"),
+    ("reset", "Сбросить список продуктов"),
+    ("profile", "Показать профиль чата"),
+    ("help", "Справка"),
+]
+
+class GroceryBot:
+    def __init__(self, token: Optional[str] = None, db_path: str = "grocery.sqlite",
+                 providers: Optional[Dict[str, object]] = None, api: Optional[TelegramAPI] = None):
+        self.api = api or TelegramAPI(token or "")
+        self.state = State(db_path)
+        self.profiles: Dict[int, dict] = {}
+        self.providers = providers or {"vkusvill": VkusVillProvider(), "lenta": LentaProvider()}
+        self._offset = None
+        self._me = None
+
+    # ---------- profile ----------
+    def profile(self, chat_id: int) -> dict:
+        if chat_id not in self.profiles:
+            self.profiles[chat_id] = new_profile(chat_id)
+        return self.profiles[chat_id]
+
+    def save_profile(self, chat_id: int, profile: dict):
+        self.profiles[chat_id] = profile
+        # store in chat as document (profile.yaml)
+        try:
+            content = to_yaml(profile).encode("utf-8")
+            res = self.api.send_document(chat_id, "profile.yaml", content, caption="Профиль чата (обновлён)")
+            if res.get("ok"):
+                profile["profile_message_id"] = res["result"]["message_id"]
+                profile["profile_file_id"] = res["result"].get("document", {}).get("file_id")
+        except Exception:
+            traceback.print_exc()
+
+    # ---------- commands ----------
+    def handle_update(self, upd: dict):
+        if "callback_query" in upd:
+            return self.handle_callback(upd["callback_query"])
+        msg = upd.get("message") or upd.get("edited_message")
+        if not msg:
+            return
+        chat = msg.get("chat", {})
+        chat_id = chat.get("id")
+        text = msg.get("text") or msg.get("caption") or ""
+        is_edit = "edited_message" in upd
+        is_delete = False
+        author = (msg.get("from") or {}).get("username") or str((msg.get("from") or {}).get("id"))
+        if chat.get("type") in ("group", "supergroup"):
+            if not text.startswith("/"):
+                if not is_edit:
+                    self.state.save_message(chat_id, msg["message_id"], author, text)
+                else:
+                    self.state.save_message(chat_id, msg["message_id"], author, text, edited=True)
+        if not text:
+            return
+        if text.startswith("/"):
+            self.cmd(chat_id, msg, text)
+        else:
+            self.maybe_trigger(chat_id, text, msg)
+
+    def cmd(self, chat_id: int, msg: dict, text: str):
+        parts = text.strip().split()
+        cmd = parts[0].lstrip("/").split("@")[0].lower()
+        arg = " ".join(parts[1:]).strip()
+        if cmd in ("start", "help"):
+            self.send(chat_id, self.help_text())
+        elif cmd == "profile":
+            self.send(chat_id, "```\n" + to_yaml(self.profile(chat_id))[:3500] + "\n```")
+        elif cmd == "sobiray":
+            self.run_purchase(chat_id, trigger="command")
+        elif cmd == "stores":
+            self.cmd_stores(chat_id, arg)
+        elif cmd == "address":
+            self.cmd_address(chat_id, arg)
+        elif cmd == "budget":
+            self.cmd_set_number(chat_id, "budget", arg, "Бюджет, ₽")
+        elif cmd == "threshold":
+            self.cmd_set_number(chat_id, "switch_threshold", arg, "Порог режима A/B, ₽")
+        elif cmd == "balance":
+            self.cmd_balance(chat_id, arg)
+        elif cmd == "priority":
+            self.cmd_priority(chat_id, arg)
+        elif cmd == "questions":
+            self.cmd_questions(chat_id, arg)
+        elif cmd == "manifest":
+            self.cmd_manifest(chat_id, arg)
+        elif cmd == "reset":
+            self.state.clear_messages(chat_id)
+            self.send(chat_id, "Список продуктов сброшен. Со старой корзиной больше не работаем.")
+        elif cmd == "settings":
+            self.send(chat_id, self.settings_text(chat_id))
+        elif cmd == "triggers":
+            self.send(chat_id, "Расписание: по умолчанию ср/сб 14:30. Команда: /sobiray. Предполёт: за 24 ч (Любимый продукт).")
+        else:
+            self.send(chat_id, "Неизвестная команда. /help")
+
+    # ---------- helpers ----------
+    def send(self, chat_id: int, text: str, **kwargs):
+        return self.api.send_message(chat_id, text, **kwargs)
+
+    def help_text(self) -> str:
+        lines = ["Я собираю продукты в ВкусВилле и Ленте по вашим сообщениям.",
+                 "Пишите по одному продукту в сообщении, например: «говядина».",
+                 "Запуск: среда/суббота 14:30 или команда /sobiray (слово «Собирай»).",
+                 "", "Команды:"]
+        lines += [f"/{c} — {d}" for c, d in COMMANDS]
+        return "\n".join(lines)
+
+    def settings_text(self, chat_id: int) -> str:
+        p = self.profile(chat_id)
+        return (f"Чат {chat_id}\nМагазины: {', '.join(p['stores'])}\n"
+                f"Приоритет: {', '.join(p['store_priority'])}\n"
+                f"Порог A/B: {p['switch_threshold']} ₽; разница для баланс: {p['balance_diff_threshold']} ₽\n"
+                f"Пороги корзин: {p['balance_min_cart']}\n"
+                f"Бюджет: {p['budget']} ₽\nУровень вопросов: {p['question_level']}\n"
+                f"Адрес: {p.get('address') or '—'}")
+
+    def cmd_stores(self, chat_id: int, arg: str):
+        p = self.profile(chat_id)
+        if arg:
+            stores = [s.strip().lower() for s in arg.replace(",", " ").split() if s.strip() in self.providers]
+            if stores:
+                p["stores"] = stores
+                self.save_profile(chat_id, p)
+                self.send(chat_id, f"Магазины: {', '.join(stores)}")
+                return
+            self.send(chat_id, "Нет таких магазинов. Доступны: " + ", ".join(self.providers))
+            return
+        kb = {"inline_keyboard": [[{"text": f"{'✅' if s in p['stores'] else '⬜'} {self.providers[s].name}", "callback_data": f"store:{s}"}] for s in self.providers]}
+        self.send(chat_id, "Выберите магазины:", reply_markup=kb)
+
+    def handle_callback(self, cq: dict):
+        data = cq.get("data", "")
+        chat_id = cq["message"]["chat"]["id"]
+        if data.startswith("store:"):
+            s = data.split(":", 1)[1]
+            p = self.profile(chat_id)
+            if s in p["stores"]:
+                if len(p["stores"]) > 1:
+                    p["stores"].remove(s)
+            elif s in self.providers:
+                p["stores"].append(s)
+            p["store_priority"] = list(p["stores"])
+            self.save_profile(chat_id, p)
+            kb = {"inline_keyboard": [[{"text": f"{'✅' if s in p['stores'] else '⬜'} {self.providers[s].name}", "callback_data": f"store:{s}"}] for s in self.providers]}
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
+            try:
+                self.api.call_json("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": cq["message"]["message_id"], "reply_markup": kb})
+            except Exception:
+                pass
+
+    def cmd_address(self, chat_id: int, arg: str):
+        p = self.profile(chat_id)
+        if arg:
+            p["address"] = arg
+            self.save_profile(chat_id, p)
+            self.send(chat_id, "Адрес сохранён.")
+        else:
+            self.send(chat_id, "Напишите: /address Москва, ул. ..., д. ...")
+
+    def cmd_set_number(self, chat_id: int, key: str, arg: str, label: str):
+        p = self.profile(chat_id)
+        try:
+            val = float(arg.replace(",", "."))
+            p[key] = val
+            self.save_profile(chat_id, p)
+            self.send(chat_id, f"{label}: {val:g}")
+        except ValueError:
+            self.send(chat_id, f"Текущее значение {label}: {p[key]}. Напишите число, например: /{ 'budget' if key=='budget' else 'threshold'} 3000")
+
+    def cmd_balance(self, chat_id: int, arg: str):
+        p = self.profile(chat_id)
+        if not arg:
+            self.send(chat_id, "Пороги: " + ", ".join(f"{k}: {v} ₽" for k, v in p["balance_min_cart"].items()) +
+                       "\nИзменить: /balance vkusvill 1200 lenta 1200")
+            return
+        toks = arg.replace(",", " ").split()
+        changed = []
+        i = 0
+        while i + 1 < len(toks) + 1:
+            if i + 1 < len(toks) and toks[i] in self.providers:
+                try:
+                    p["balance_min_cart"][toks[i]] = float(toks[i + 1])
+                    changed.append(toks[i])
+                except ValueError:
+                    pass
+                i += 2
+            else:
+                i += 1
+        self.save_profile(chat_id, p)
+        self.send(chat_id, "Пороги: " + ", ".join(f"{k}: {v} ₽" for k, v in p["balance_min_cart"].items()))
+
+    def cmd_priority(self, chat_id: int, arg: str):
+        p = self.profile(chat_id)
+        if arg:
+            order = [s.strip().lower() for s in arg.replace(",", " ").split() if s.strip() in self.providers]
+            if order:
+                p["store_priority"] = order
+                self.save_profile(chat_id, p)
+        self.send(chat_id, "Приоритет: " + ", ".join(p["store_priority"]))
+
+    def cmd_questions(self, chat_id: int, arg: str):
+        p = self.profile(chat_id)
+        arg = arg.strip().lower()
+        if arg in ("all", "important", "critical"):
+            p["question_level"] = arg
+            self.save_profile(chat_id, p)
+        self.send(chat_id, f"Уровень вопросов: {p['question_level']} (all/important/critical)")
+
+    def cmd_manifest(self, chat_id: int, arg: str):
+        p = self.profile(chat_id)
+        if arg:
+            low = arg.lower()
+            if low.startswith("+"):
+                p["manifest"].append({"item": arg[1:].strip(), "level": "boosted"})
+            elif low.startswith("-"):
+                p["manifest"].append({"item": arg[1:].strip(), "level": "forbidden"})
+            elif low == "reset":
+                p["manifest"] = []
+            self.save_profile(chat_id, p)
+        items = p["manifest"]
+        if not items:
+            self.send(chat_id, "Манифест пуст. /manifest +говядина — повышенный приоритет; /manifest -сыр — не брать.")
+        else:
+            self.send(chat_id, "\n".join(f"{m['level']}: {m['item']}" for m in items))
+
+    def maybe_trigger(self, chat_id: int, text: str, msg: dict):
+        if "собирай" in text.lower():
+            self.run_purchase(chat_id, trigger="command")
+
+    # ---------- purchase pipeline ----------
+    def run_purchase(self, chat_id: int, trigger: str = "command"):
+        p = self.profile(chat_id)
+        msgs = self.state.get_messages(chat_id)
+        if not msgs:
+            return  # no messages — silence
+        wishes = parse_messages(msgs)
+        if not wishes:
+            return
+        stores = p["stores"]
+        # build full carts per store: pick cheapest matching product per wish
+        totals: Dict[str, float] = {}
+        picks: Dict[str, List[dict]] = {}
+        for sid in stores:
+            prov = self.providers.get(sid)
+            if not prov:
+                continue
+            items = []
+            total = 0.0
+            for w in wishes:
+                try:
+                    res = prov.search(w.name, limit=10)
+                except Exception:
+                    res = []
+                if not res:
+                    continue
+                # rank by rating score then price
+                def key(c):
+                    r = c.get("rating") or {}
+                    sc = rating_score(r.get("average"), r.get("count")) or 0
+                    return (-sc, c.get("price") or 1e9)
+                best = sorted(res, key=key)[0]
+                price = best.get("price") or 0
+                qty = w.qty or 1
+                q = qty if w.weight is None else max(1, round(qty))
+                items.append({"id": best["id"], "q": q, "name": best.get("name"), "price": price, "url": best.get("url")})
+                total += price * q
+            if items:
+                totals[sid] = total
+                picks[sid] = items
+        if not totals:
+            self.send(chat_id, "Не удалось подобрать товары ни в одном магазине.")
+            return
+        # mode selection
+        S = min(totals.values())
+        if S <= p["switch_threshold"]:
+            chosen, balanced = threshold_choice(totals, p.get("balance_diff_threshold", 300), default_store="vkusvill")
+            mode = "A"
+            plan_stores = [chosen] if chosen in totals else list(totals)[:1]
+        else:
+            # mode B: balance only if diff > threshold
+            vals = sorted(totals.values())
+            diff = vals[-1] - vals[0] if len(vals) > 1 else 0
+            if diff <= p.get("balance_diff_threshold", 300):
+                mode = "B"
+                plan_stores = ["vkusvill"] if "vkusvill" in totals else list(totals)[:1]
+            else:
+                mode = "B"
+                plan_stores = list(totals.keys())
+        # create wallets/carts via providers
+        links = []
+        warnings = []
+        if mode == "A":
+            sid = plan_stores[0]
+            try:
+                cart = self.providers[sid].create_cart(picks[sid])
+                if cart.get("url"):
+                    links.append((sid, cart["url"], totals[sid]))
+                else:
+                    warnings.append(f"{self.providers[sid].name}: корзина не создана")
+            except Exception as e:
+                warnings.append(f"{self.providers[sid].name}: ошибка корзины ({e})")
+        else:
+            # simplest: if both stores, split by cheapest item (unless diff<=threshold or impossible)
+            if len(plan_stores) == 1:
+                sid = plan_stores[0]
+                cart = self.providers[sid].create_cart(picks[sid])
+                if cart.get("url"):
+                    links.append((sid, cart["url"], totals[sid]))
+            else:
+                costs = {sid: {str(i): it["price"] * it["q"] for i, it in enumerate(picks[sid])} for sid in plan_stores}
+                plan, active, sums = find_plan(plan_stores, costs, p["balance_min_cart"], p["store_priority"])
+                if plan is None:
+                    sid = min(totals, key=lambda s: totals[s])
+                    cart = self.providers[sid].create_cart(picks[sid])
+                    if cart.get("url"):
+                        links.append((sid, cart["url"], totals[sid]))
+                else:
+                    by_store = {s: [] for s in active}
+                    for sid in plan_stores:
+                        for i, it in enumerate(picks[sid]):
+                            pos = str(i)
+                            if pos in plan:
+                                target = plan[pos]
+                                if target == sid:
+                                    by_store[target].append(it)
+                    for sid in active:
+                        try:
+                            cart = self.providers[sid].create_cart(by_store[sid])
+                            if cart.get("url"):
+                                links.append((sid, cart["url"], sums.get(sid, 0)))
+                        except Exception as e:
+                            warnings.append(f"{self.providers[sid].name}: ошибка корзины ({e})")
+        self.send_run(chat_id, links, warnings, mode, S, trigger)
+        self.update_manifest(chat_id, wishes)
+
+    def update_manifest(self, chat_id: int, wishes):
+        p = self.profile(chat_id)
+        for w in wishes:
+            if not any(m["item"].lower() == w.name.lower() for m in p["manifest"]):
+                p["manifest"].append({"item": w.name, "level": "normal"})
+        self.profiles[chat_id] = p
+
+    def send_run(self, chat_id, links, warnings, mode, total, trigger):
+        lines = []
+        if links:
+            for sid, url, t in links:
+                lines.append(f"{self.providers[sid].name}: {t:.0f} ₽ — {url}")
+        if warnings:
+            lines += ["", *warnings]
+        if not lines:
+            lines = ["Корзина не создана."]
+        text = "\n".join(lines)
+        self.send(chat_id, text)
+        self.state.add_run(chat_id, trigger, "done", mode, total, [l[1] for l in links], warnings)
+
+    # ---------- main loop ----------
+    def check_schedule(self, now: Optional[datetime] = None):
+        from datetime import datetime as dt
+        now = now or dt.now()
+        day = now.strftime("%a").lower()[:3]
+        hm = now.strftime("%H:%M")
+        for chat_id, p in list(self.profiles.items()):
+            sch = p.get("schedule") or {}
+            if day in (sch.get("days") or []) and sch.get("time") == hm:
+                key = f"{chat_id}:{now.date()}:{hm}"
+                if getattr(self, "_last_sched", None) == key:
+                    continue
+                self._last_sched = key
+                self.run_purchase(chat_id, trigger="schedule")
+
+    def poll_forever(self):
+        last_sched_check = 0.0
+        while True:
+            try:
+                now_ts = time.time()
+                if now_ts - last_sched_check >= 30:
+                    last_sched_check = now_ts
+                    try:
+                        self.check_schedule()
+                    except Exception:
+                        traceback.print_exc()
+                ups = self.api.get_updates(offset=self._offset, timeout=25)
+                for u in ups:
+                    self._offset = u["update_id"] + 1
+                    try:
+                        self.handle_update(u)
+                    except Exception:
+                        traceback.print_exc()
+            except KeyboardInterrupt:
+                raise
+            except Exception:
+                traceback.print_exc()
+                time.sleep(3)
+
+
+def main():
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        print("TELEGRAM_BOT_TOKEN не задан", file=sys.stderr)
+        sys.exit(2)
+    bot = GroceryBot(token, db_path=os.environ.get("GROCERY_DB", "grocery.sqlite"))
+    bot.api.set_my_commands([{"command": c, "description": d} for c, d in COMMANDS])
+    bot.poll_forever()
+
+if __name__ == "__main__":
+    main()
