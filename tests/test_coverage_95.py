@@ -1016,6 +1016,112 @@ def test_question_remove_only_removes_from_card_store():
     assert "lenta" not in created
 
 
+def test_vkusvill_availability_filtering():
+    from grocery.stores.vkusvill import _extract_availability
+    assert _extract_availability({"available": False}) is False
+    assert _extract_availability({"in_stock": True}) is True
+    assert _extract_availability({"availability": {"status": "out_of_stock"}}) is False
+    assert _extract_availability({"availability": {"status": "in_stock"}}) is True
+    assert _extract_availability({"stock": 0}) is False
+    assert _extract_availability({"stock": 5}) is True
+    assert _extract_availability({"id": 1, "name": "Сыр"}) is None
+
+    w = parse_wish("молоко")
+    cands = [
+        {"id": "1", "name": "Молоко А", "price": 80, "available": False, "rating": {"average": 5.0, "count": 999}},
+        {"id": "2", "name": "Молоко Б", "price": 100, "available": True, "rating": {"average": 4.7, "count": 100}},
+        {"id": "3", "name": "Молоко В", "price": 90, "available": None, "rating": {"average": 4.8, "count": 100}},
+    ]
+    ordered, tier = rank_candidates(w, cands)
+    assert all(c["id"] != "1" for c in ordered)
+    assert ordered[0]["id"] == "3" and tier == 0
+
+
+def test_question_alt_empty_removes_item_from_store_cart():
+    api = _FakeAPI()
+    created = {}
+
+    class _Store:
+        def __init__(self, sid, name):
+            self.id = sid
+            self.name = name
+
+        def create_cart(self, items):
+            created[self.id] = items
+            return {"url": f"https://{self.id}.example/cart"}
+
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _Store("lenta", "Лента"), "vkusvill": _Store("vkusvill", "ВкусВилл")}, api=api)
+    bot.pending_finalize[1] = {
+        "picks": {
+            "vkusvill": [{"id": "v1", "key": "соус", "name": "Соус не острый", "price": 120, "q": 1}],
+            "lenta": [{"id": "l1", "key": "сыр", "name": "Сыр Пармезан", "price": 300, "q": 1}],
+        },
+        "wishes": [],
+        "warnings": [],
+        "trigger": "command",
+        "pending_qids": {"q1"},
+    }
+    bot.pending_questions[1] = {
+        "q1": {"key": "соус", "store": "vkusvill", "wish_name": "Очень острый соус", "chosen_name": "Соус не острый", "alternatives": []}
+    }
+    bot._handle_question_action(1, 88, "q1", "alt")
+    assert "убрана из корзины" in api.edited[-1][2]
+    assert "vkusvill" not in created
+    assert "lenta" in created and created["lenta"][0]["name"] == "Сыр Пармезан"
+
+
+def test_llm_choose_candidates_batch_and_loop_guard(monkeypatch):
+    client = LLMClient(api_key="k")
+    monkeypatch.setattr(client, "chat", lambda *a, **k: json.dumps({"k1": 1, "k2": None, "k3": 99}))
+    res = client.choose_candidates_batch([
+        {"key": "k1", "wish": "острый соус", "store": "lenta", "candidates": [{"name": "Кетчуп", "price": 90}, {"name": "Табаско", "price": 300}]},
+        {"key": "k2", "wish": "лук замороженный", "store": "lenta", "candidates": [{"name": "Лук свежий", "price": 30}]},
+        {"key": "k3", "wish": "сыр", "store": "lenta", "candidates": [{"name": "Сыр", "price": 200}]},
+    ])
+    assert res == {"k1": 1, "k2": None, "k3": None}
+
+    # Anti-loop guard in bot: repeated replacement query is skipped on second iteration
+    api = _FakeAPI()
+
+    class _P:
+        id = "lenta"
+        name = "Лента"
+
+        def __init__(self):
+            self.queries = []
+
+        def search(self, query, page=1, limit=10):
+            self.queries.append(query)
+            return [{"id": "1", "name": "Соус сладкий", "price": 90, "rating": {"average": 4.8, "count": 100}}] if page == 1 else []
+
+        def create_cart(self, items):
+            return {"url": "https://lenta/1"}
+
+    class _LoopLLM:
+        def __init__(self):
+            self.reviews = 0
+
+        def expand_queries(self, wishes):
+            return wishes
+
+        def choose_candidates_batch(self, items):
+            return {items[0]["key"]: 0}
+
+        def review_cart(self, wishes, cart):
+            self.reviews += 1
+            return {"ok": False, "replacements": [{"index": 1, "query": "соус табаско", "reason": "не острый"}]}
+
+    prov = _P()
+    llm = _LoopLLM()
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": prov}, api=api, llm=llm)
+    bot.profile(1)["stores"] = ["lenta"]
+    bot.state.save_message(1, 1, "u", "Очень острый соус")
+    bot.run_purchase(1, trigger="command")
+    # Stops right away instead of spinning 10 times with identical query!
+    assert llm.reviews <= 2
+    assert prov.queries.count("соус табаско") == 1
+
+
 def test_llm_helper_methods_and_headers(monkeypatch):
     client = LLMClient(api_key="k")
     monkeypatch.setattr(client, "chat", lambda *a, **k: '[{"name":"сыр","qty":1,"unit":"шт","source_message_id":1}]')

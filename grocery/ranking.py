@@ -207,6 +207,8 @@ def rank_candidates(
     man = manifest or []
     filtered = []
     for c in candidates:
+        if c.get("available") is False:
+            continue
         if _manifest_bucket(c.get("name") or "", man) == 2:
             continue
         max_price = getattr(wish, "max_price", None)

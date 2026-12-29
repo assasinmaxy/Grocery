@@ -268,3 +268,50 @@ class LLMClient:
         if clean_repls:
             ok = False
         return {"ok": ok, "replacements": clean_repls}
+
+    # ---------- 8) batch candidate selection from top-N per store ----------
+    def choose_candidates_batch(self, items: List[Dict[str, Any]]) -> Dict[str, Optional[int]]:
+        """Choose the best matching candidate index (0-based) for each wish in ONE LLM call.
+
+        Each entry in ``items``: {"key": str, "wish": str, "store": str, "candidates": [{"name", "price"}]}.
+        Returns {key: index_or_None}.
+        """
+        if not items:
+            return {}
+        sys = (
+            "Ты — эксперт по подбору продуктов в онлайн-магазинах (ВкусВилл, Лента).\n"
+            "Для каждой позиции дан запрос пользователя (wish) и список кандидатов из магазина "
+            "(candidates, индексация с 0).\n"
+            "Выбери наиболее подходящий товар по смыслу, типу продукта, бренду, состоянию "
+            "(замороженный/свежий/в рассоле/без косточек/острый).\n"
+            "Если НИ ОДИН кандидат не подходит (например, вместо замороженного лука только свежий, "
+            "вместо острого соуса только сладкий чили/кетчуп, вместо 'Бульмени' другие пельмени, "
+            "вместо указанного бренда другой бренд) — верни null.\n"
+            "Верни СТРОГО JSON-объект вида {\"<key>\": <0-based int или null>, ...}. "
+            "Никаких пояснений вне JSON."
+        )
+        compact = [
+            {
+                "key": it["key"],
+                "wish": it["wish"],
+                "candidates": [{"i": idx, "name": c.get("name"), "price": c.get("price")} for idx, c in enumerate(it.get("candidates") or [])],
+            }
+            for it in items
+        ]
+        raw = self.chat([
+            {"role": "system", "content": sys},
+            {"role": "user", "content": json.dumps({"items": compact}, ensure_ascii=False)},
+        ], max_tokens=4096)
+        d = self._json(raw)
+        if not isinstance(d, dict):
+            raise LLMError("choose_candidates_batch: expected object")
+        out: Dict[str, Optional[int]] = {}
+        by_key = {it["key"]: len(it.get("candidates") or []) for it in items}
+        for k, v in d.items():
+            if k not in by_key:
+                continue
+            if isinstance(v, int) and 0 <= v < by_key[k]:
+                out[k] = v
+            else:
+                out[k] = None
+        return out

@@ -3,6 +3,33 @@ from typing import List, Dict, Any, Optional
 from ..store_provider import StoreProvider
 from ..mcp_client import MCPClient
 
+def _extract_availability(it: Dict[str, Any]) -> Optional[bool]:
+    """Return True/False if VkusVill API reported stock status, else None."""
+    for key in ("available", "is_available", "in_stock", "inStock"):
+        if key in it and isinstance(it[key], bool):
+            return it[key]
+    av = it.get("availability")
+    if isinstance(av, dict):
+        for key in ("available", "in_stock", "is_available"):
+            if key in av and isinstance(av[key], bool):
+                return av[key]
+        status = str(av.get("status") or "").lower()
+        if status in ("out_of_stock", "unavailable", "none", "absent", "нет в наличии"):
+            return False
+        if status in ("in_stock", "available", "ok", "в наличии"):
+            return True
+    elif isinstance(av, str):
+        low = av.lower()
+        if low in ("out_of_stock", "unavailable", "нет", "нет в наличии"):
+            return False
+        if low in ("in_stock", "available", "да", "в наличии"):
+            return True
+    stock = it.get("stock")
+    if isinstance(stock, (int, float)):
+        return stock > 0
+    return None
+
+
 class VkusVillProvider(StoreProvider):
     id = "vkusvill"
     name = "ВкусВилл"
@@ -26,6 +53,7 @@ class VkusVillProvider(StoreProvider):
                 "weight": it.get("weight"),
                 "rating": it.get("rating"),
                 "url": it.get("url"),
+                "available": _extract_availability(it),
                 "store": self.id,
             })
         return out

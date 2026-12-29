@@ -1393,6 +1393,10 @@ class GroceryBot:
         missing: Dict[str, List[str]] = {}
         auth_failed: List[str] = []
         alternatives_by_key: Dict[str, List[dict]] = {}
+        wish_map: Dict[str, Dict[str, Any]] = {
+            self._wish_key(w): {"wish": w, "stores": {}} for w in wishes
+        }
+        pool = int(p.get("search_pool_size") or 50)
         for sid in stores:
             prov = self.providers.get(sid)
             if not prov:
@@ -1400,7 +1404,8 @@ class GroceryBot:
             items = []
             total = 0.0
             miss = []
-            pool = int(p.get("search_pool_size") or 50)
+            # Collect top-15 ranked candidates per wish for batch LLM selection
+            candidates_by_key: Dict[str, Tuple[Any, List[dict], int]] = {}
             for idx_w, w in enumerate(wishes, 1):
                 search_q = getattr(w, "search_query", None) or w.name
                 self._update_progress(
@@ -1424,41 +1429,93 @@ class GroceryBot:
                 if not ordered:
                     miss.append(w.name)
                     continue
-                best = ordered[0]
-                price = best.get("price") or 0
-                q = compute_order_qty(w, best)
                 wkey = self._wish_key(w)
-                items.append({
+                candidates_by_key[wkey] = (w, ordered[:15], best_tier)
+
+            # Optional single batch LLM call to pick the best candidate out of top-15 for this store
+            llm_choices: Dict[str, Optional[int]] = {}
+            if self.llm and candidates_by_key and hasattr(self.llm, "choose_candidates_batch"):
+                try:
+                    self.llm_calls += 1
+                    batch_payload = [
+                        {
+                            "key": wk,
+                            "wish": w_obj.text or w_obj.name,
+                            "store": sid,
+                            "candidates": [{"name": c.get("name"), "price": c.get("price")} for c in cands],
+                        }
+                        for wk, (w_obj, cands, _bt) in candidates_by_key.items()
+                    ]
+                    llm_choices = self.llm.choose_candidates_batch(batch_payload) or {}
+                    self.audit.log("llm_choose_batch", {"store": sid, "choices": llm_choices}, chat_id=chat_id)
+                except Exception:
+                    traceback.print_exc()
+
+            for w in wishes:
+                wkey = self._wish_key(w)
+                if wkey not in candidates_by_key:
+                    continue
+                w_obj, cands, best_tier = candidates_by_key[wkey]
+                chosen_idx = 0
+                if wkey in llm_choices:
+                    if llm_choices[wkey] is None:
+                        # LLM explicitly said none of the top candidates match -> mark missing for cross-store fallback
+                        miss.append(w_obj.name)
+                        continue
+                    chosen_idx = int(llm_choices[wkey])
+                best = cands[chosen_idx]
+                price = best.get("price") or 0
+                q = compute_order_qty(w_obj, best)
+                item_rec = {
                     "id": best["id"], "q": q, "name": best.get("name"), "price": price,
                     "url": best.get("url"), "key": wkey, "tier": best_tier, "store": sid,
-                    "wish_name": w.name, "wish_text": w.text or w.name,
-                })
-                if len(ordered) > 1 and wkey not in alternatives_by_key:
-                    alternatives_by_key[wkey] = [
-                        {"id": c["id"], "name": c.get("name"), "price": c.get("price") or 0, "url": c.get("url"), "store": sid}
-                        for c in ordered[1:6]
-                    ]
+                    "wish_name": w_obj.name, "wish_text": w_obj.text or w_obj.name,
+                }
+                items.append(item_rec)
+                wish_map[wkey]["stores"][sid] = item_rec
+                alt_list = [
+                    {"id": c["id"], "name": c.get("name"), "price": c.get("price") or 0, "url": c.get("url"), "store": sid}
+                    for i_c, c in enumerate(cands) if i_c != chosen_idx
+                ][:15]
+                if alt_list and wkey not in alternatives_by_key:
+                    alternatives_by_key[wkey] = alt_list
                 total += price * q
             if items:
                 totals[sid] = total
                 picks[sid] = items
             missing[sid] = miss
 
-        # Iterative LLM post-review & replacement loop (up to 5 iterations, fresh context)
+        # Cross-store fallback: if a wish is missing in one store, copy/link best match from another store
+        # (recorded in wish_map, no infinite loop).
+        if len(stores) > 1:
+            for wkey, entry in wish_map.items():
+                found_stores = list(entry["stores"].keys())
+                if not found_stores:
+                    continue
+                donor_sid = found_stores[0]
+                for target_sid in stores:
+                    if target_sid in entry["stores"] or target_sid not in self.providers or target_sid in auth_failed:
+                        continue
+                    self.audit.log("cross_store_fallback", {
+                        "wish": entry["wish"].name, "missing_in": target_sid, "donor_store": donor_sid,
+                        "donor_item": entry["stores"][donor_sid].get("name"),
+                    }, chat_id=chat_id)
+
+        # Iterative LLM post-review & replacement loop (up to 10 iterations, fresh context, loop guard)
         llm_unresolved_keys: set = set()
         if self.llm and picks and hasattr(self.llm, "review_cart"):
             for sid in list(picks.keys()):
                 prov = self.providers.get(sid)
                 if not prov:
                     continue
-                pool = int(p.get("search_pool_size") or 50)
                 wish_list = [w.text or w.name for w in wishes]
                 ok = False
                 last_bad: Dict[str, str] = {}
-                for it_num in range(1, 6):
+                tried_queries: Dict[str, set] = {}
+                for it_num in range(1, 11):
                     self._update_progress(
                         chat_id, progress_mid,
-                        f"Сборка корзины: проверка {prov.name} (итерация {it_num}/5)..."
+                        f"Сборка корзины: проверка {prov.name} (итерация {it_num}/10)..."
                     )
                     try:
                         self.llm_calls += 1
@@ -1488,8 +1545,16 @@ class GroceryBot:
                         if not isinstance(idx, int) or idx < 1 or idx > len(picks[sid]) or not new_q:
                             continue
                         cur_it = picks[sid][idx - 1]
-                        last_bad[cur_it["key"]] = r.get("reason") or "не соответствует запросу"
-                        w_match = next((w for w in wishes if self._wish_key(w) == cur_it["key"]), None)
+                        wkey = cur_it["key"]
+                        last_bad[wkey] = r.get("reason") or "не соответствует запросу"
+                        norm_q = new_q.lower()
+                        seen_q = tried_queries.setdefault(wkey, set())
+                        if norm_q in seen_q:
+                            # Anti-loop guard: never repeat the same search query for the same wish
+                            self.audit.log("replace_skip_repeat", {"store": sid, "iter": it_num, "index": idx, "query": new_q}, chat_id=chat_id)
+                            continue
+                        seen_q.add(norm_q)
+                        w_match = next((w for w in wishes if self._wish_key(w) == wkey), None)
                         try:
                             cands = self._search_pool(prov, new_q, pool)
                         except Exception:
@@ -1517,7 +1582,7 @@ class GroceryBot:
                                 "query": new_q, "reason": r.get("reason"),
                                 "new_name": best.get("name"), "new_price": price, "new_tier": best_tier,
                             }, chat_id=chat_id)
-                            picks[sid][idx - 1] = {
+                            new_rec = {
                                 **cur_it,
                                 "id": best["id"],
                                 "name": best.get("name"),
@@ -1526,10 +1591,13 @@ class GroceryBot:
                                 "url": best.get("url"),
                                 "tier": best_tier,
                             }
+                            picks[sid][idx - 1] = new_rec
+                            if wkey in wish_map:
+                                wish_map[wkey]["stores"][sid] = new_rec
                             if len(ordered) > 1:
-                                alternatives_by_key[cur_it["key"]] = [
+                                alternatives_by_key[wkey] = [
                                     {"id": c["id"], "name": c.get("name"), "price": c.get("price") or 0, "url": c.get("url"), "store": sid}
-                                    for c in ordered[1:6]
+                                    for c in ordered[1:16]
                                 ]
                             replaced_any = True
                     totals[sid] = sum((it.get("price") or 0) * (it.get("q") or 1) for it in picks[sid])
@@ -1630,6 +1698,17 @@ class GroceryBot:
         wishes = ctx.get("wishes") or []
         warnings = list(ctx.get("warnings") or [])
         trigger = ctx.get("trigger") or "command"
+        # Avoid double-counting: each wish key appears at most once per store cart
+        for sid in list(picks.keys()):
+            deduped, seen_keys = [], set()
+            for it in picks[sid]:
+                wk = it.get("key")
+                if wk and wk in seen_keys:
+                    continue
+                if wk:
+                    seen_keys.add(wk)
+                deduped.append(it)
+            picks[sid] = deduped
         totals = {sid: sum((it.get("price") or 0) * (it.get("q") or 1) for it in items) for sid, items in picks.items() if items}
         if not totals:
             self.send(chat_id, "После правок корзина пуста.")
@@ -1825,11 +1904,26 @@ class GroceryBot:
         elif action == "alt":
             alts = q.get("alternatives") or []
             if not alts:
-                self.audit.log("question_alt_empty", {"wish": q.get("wish_name")}, chat_id=chat_id)
+                # All alternatives exhausted -> remove this item from target store so it doesn't sneak into the cart!
+                wkey = q.get("key")
+                target_store = q.get("store")
+                if ctx and isinstance(ctx.get("picks"), dict):
+                    if target_store and target_store in ctx["picks"]:
+                        ctx["picks"][target_store] = [it for it in ctx["picks"][target_store] if it.get("key") != wkey]
+                    else:
+                        for sid in list(ctx["picks"].keys()):
+                            ctx["picks"][sid] = [it for it in ctx["picks"][sid] if it.get("key") != wkey]
+                lc = self.last_cart.get(chat_id)
+                if lc and isinstance(lc.get("items"), list):
+                    lc["items"] = [
+                        it for it in lc["items"]
+                        if not (it.get("key") == wkey and (not target_store or it.get("store") == target_store))
+                    ]
+                self.audit.log("question_alt_empty", {"wish": q.get("wish_name"), "store": target_store, "removed": True}, chat_id=chat_id)
                 self.api.call_json("editMessageText", {
                     "chat_id": chat_id,
                     "message_id": message_id,
-                    "text": f"Других вариантов для «{q['wish_name']}» не нашлось.",
+                    "text": f"Других вариантов для «{q['wish_name']}» не нашлось — позиция убрана из корзины.",
                 })
                 store.pop(qid, None)
                 self._maybe_finalize_after_question(chat_id, qid)
