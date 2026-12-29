@@ -39,7 +39,7 @@ def test_search_pool_paginates_up_to_pool_size():
     bot, api, _, _ = _bot(vv, ln)
     bot.profile(1)["search_pool_size"] = 25
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert 1 in vv.search_calls and 2 in vv.search_calls and 3 in vv.search_calls
 
 
@@ -47,7 +47,7 @@ def test_search_pool_stops_when_pages_empty():
     vv = CountingProvider("vkusvill", "ВкусВилл", {1: [_prod(1, 100)]})
     bot, api, _, _ = _bot(vv)
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert vv.search_calls.count(1) >= 1
 
 
@@ -57,7 +57,7 @@ def test_questions_level_all_has_hint_and_max_two():
     bot, api, _, _ = _bot(vv, ln)
     bot.profile(1)["question_level"] = "all"
     bot.state.save_message(1, 1, "u", "молоко")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     txt = api.sent[-1][1]
     assert "Количество вопросов можно уменьшить" in txt
     qs = [l for l in txt.splitlines() if l.startswith("молоко:")]
@@ -84,16 +84,16 @@ def test_question_allowed_matrix():
 
 def test_triggers_show_and_set():
     bot, api, _, _ = _bot()
-    bot.cmd(1, {}, "/triggery")
+    bot.cmd(1, {}, "/triggers")
     assert "Расписание" in api.sent[-1][1]
-    bot.cmd(1, {}, "/triggery wed,fri 10:15")
+    bot.cmd(1, {}, "/triggers wed,fri 10:15")
     p = bot.profile(1)
     assert p["schedule"]["days"] == ["wed", "fri"] and p["schedule"]["time"] == "10:15"
 
 
 def test_triggers_bad_time_ignored():
     bot, api, _, _ = _bot()
-    bot.cmd(1, {}, "/triggery xyz")
+    bot.cmd(1, {}, "/triggers xyz")
     assert bot.profile(1)["schedule"]["time"] == "14:30"
 
 
@@ -150,7 +150,7 @@ def test_mode_b_exclusion_warning_when_threshold_unreachable():
     bot.profile(1)["balance_min_cart"] = {"vkusvill": 3000, "lenta": 3000}
     for i, k in enumerate("abcd", start=1):
         bot.state.save_message(1, i, "u", k)
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     txt = api.sent[-1][1]
     assert "исключён" in txt or "корзина" in txt.lower()
 
@@ -183,3 +183,27 @@ def test_menu_magaziny_callback_shows_keyboard():
     bot, api, _, _ = _bot()
     bot.handle_callback({"id": "c", "data": "menu:magaziny", "message": {"chat": {"id": 1}, "message_id": 2}})
     assert "магазины" in api.sent[-1][1].lower()
+
+
+def test_menu_english_commands_and_russian_aliases():
+    from grocery.bot import COMMANDS, ALIASES
+    names = [c for c, _ in COMMANDS]
+    assert names == ["menu", "collect", "settings", "stores", "address", "triggers", "budget",
+                     "threshold", "balance", "priority", "questions", "manifest", "reset",
+                     "profile", "accounts", "help"]
+    # no transliteration left
+    for c in names:
+        assert c not in ("sobiray", "nastroyki", "magaziny", "adres", "triggery", "byudzhet",
+                         "porog", "balans", "prioritet", "voprosy", "sbros", "profil", "pomoshch")
+    # Russian typed aliases still resolve
+    assert ALIASES["меню"] == "menu"
+    assert ALIASES["собирай"] == "collect"
+    assert ALIASES["настройки"] == "settings"
+
+
+def test_russian_typed_command_works():
+    bot, api, _, _ = _bot()
+    bot.cmd(1, {}, "/настройки")
+    assert api.sent and ("Бюджет" in api.sent[-1][1] or "Чат" in api.sent[-1][1])
+    bot.cmd(1, {}, "/меню")
+    assert api.sent

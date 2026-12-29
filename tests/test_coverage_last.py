@@ -19,7 +19,7 @@ def test_run_purchase_with_llm_invalid_rows():
     llm = FakeLLM([json.dumps([{"name": "", "qty": 1}]), "[]"])
     bot, api, _, _ = _gb(vv, llm=llm)
     bot.state.save_message(1, 1, "u", "хлеб")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert api.sent
 
 
@@ -28,7 +28,7 @@ def test_llm_parse_returns_none_on_empty_rows():
     llm = FakeLLM(["[]", "[]"])
     bot, api, _, _ = _gb(vv, llm=llm)
     bot.state.save_message(1, 1, "u", "хлеб")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert api.sent
 
 
@@ -38,7 +38,7 @@ def test_llm_parse_exception_returns_none():
         def parse_wishes(self, msgs): raise RuntimeError("llm down")
     bot, api, _, _ = _gb(vv, llm=Boom())
     bot.state.save_message(1, 1, "u", "хлеб")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert api.sent
 
 
@@ -46,9 +46,9 @@ def test_followup_refine_saves_message():
     vv = SeqProvider("vkusvill", "ВкусВилл", {"говядина": [_prod(1, 1000)]})
     bot, api, _, _ = _gb(vv)
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     n = len(api.sent)
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert len(api.sent) > n
 
 
@@ -79,7 +79,7 @@ def test_questions_with_candidates_multiple():
     bot, api, _, _ = _gb(vv, ln)
     bot.profile(1)["question_level"] = "all"
     bot.state.save_message(1, 1, "u", "молоко")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     txt = api.sent[-1][1]
     assert "уменьшить" in txt
 
@@ -97,7 +97,7 @@ def test_store_excluded_warning():
     bot.profile(1)["balance_min_cart"] = {"vkusvill": 5000, "lenta": 5000}
     for i, k in enumerate("abcd", start=1):
         bot.state.save_message(1, i, "u", k)
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     txt = api.sent[-1][1]
     assert "исключён" in txt
 

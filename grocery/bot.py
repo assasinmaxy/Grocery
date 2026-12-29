@@ -22,56 +22,45 @@ class AuthError(RuntimeError):
 
 COMMANDS = [
     ("menu", "Меню — кнопки"),
-    ("sobiray", "Собрать корзины сейчас"),
-    ("nastroyki", "Настройки чата"),
-    ("magaziny", "Магазины для закупки"),
-    ("adres", "Адрес доставки"),
-    ("triggery", "Триггеры запуска"),
-    ("byudzhet", "Бюджет"),
-    ("porog", "Порог режима A/B"),
-    ("balans", "Порог балансировки по магазинам"),
-    ("prioritet", "Приоритет магазинов"),
-    ("voprosy", "Уровень уточняющих вопросов"),
+    ("collect", "Собрать корзины сейчас"),
+    ("settings", "Настройки чата"),
+    ("stores", "Магазины для закупки"),
+    ("address", "Адрес доставки"),
+    ("triggers", "Триггеры запуска"),
+    ("budget", "Бюджет"),
+    ("threshold", "Порог режима A/B"),
+    ("balance", "Порог балансировки по магазинам"),
+    ("priority", "Приоритет магазинов"),
+    ("questions", "Уровень уточняющих вопросов"),
     ("manifest", "Манифест предпочтений"),
-    ("sbros", "Сбросить список продуктов"),
-    ("profil", "Показать профиль чата"),
+    ("reset", "Сбросить список продуктов"),
+    ("profile", "Показать профиль чата"),
     ("accounts", "Аккаунты магазинов"),
-    ("pomoshch", "Справка"),
+    ("help", "Справка"),
 ]
 
-# Russian-typed aliases and legacy English names -> canonical command
+# Telegram command names can only be Latin [a-z0-9_]; the menu therefore uses
+# plain English names with Russian descriptions. Russian words work as typed
+# aliases (e.g. /меню, /собирай, /настройки).
 ALIASES = {
     "меню": "menu",
-    "sobiray": "sobiray",
-    "собирай": "sobiray",
-    "настройки": "nastroyki",
-    "магазины": "magaziny",
-    "адрес": "adres",
-    "триггеры": "triggery",
-    "бюджет": "byudzhet",
-    "порог": "porog",
-    "баланс": "balans",
-    "приоритет": "prioritet",
-    "вопросы": "voprosy",
+    "собирай": "collect",
+    "собрать": "collect",
+    "настройки": "settings",
+    "магазины": "stores",
+    "адрес": "address",
+    "триггеры": "triggers",
+    "бюджет": "budget",
+    "порог": "threshold",
+    "баланс": "balance",
+    "приоритет": "priority",
+    "вопросы": "questions",
     "манифест": "manifest",
-    "сброс": "sbros",
-    "профиль": "profil",
+    "сброс": "reset",
+    "профиль": "profile",
     "аккаунты": "accounts",
-    "помощь": "pomoshch",
-    "справка": "pomoshch",
-    # legacy English names for compatibility
-    "settings": "nastroyki",
-    "stores": "magaziny",
-    "address": "adres",
-    "triggers": "triggery",
-    "budget": "byudzhet",
-    "threshold": "porog",
-    "balance": "balans",
-    "priority": "prioritet",
-    "questions": "voprosy",
-    "reset": "sbros",
-    "profile": "profil",
-    "help": "pomoshch",
+    "помощь": "help",
+    "справка": "help",
 }
 
 class GroceryBot:
@@ -223,41 +212,41 @@ class GroceryBot:
         raw_cmd = parts[0].lstrip("/").split("@")[0].lower()
         cmd = ALIASES.get(raw_cmd, raw_cmd)
         arg = " ".join(parts[1:]).strip()
-        if cmd in ("start", "pomoshch"):
+        if cmd in ("start", "help"):
             self.send(chat_id, self.help_text())
         elif cmd == "menu":
             self.show_menu(chat_id, msg)
-        elif cmd == "profil":
+        elif cmd == "profile":
             self.send(chat_id, "```\n" + to_yaml(self.profile(chat_id))[:3500] + "\n```")
-        elif cmd == "sobiray":
+        elif cmd == "collect":
             self.run_purchase(chat_id, trigger="command")
-        elif cmd == "magaziny":
+        elif cmd == "stores":
             self.cmd_stores(chat_id, arg)
-        elif cmd == "adres":
+        elif cmd == "address":
             self.cmd_address(chat_id, arg)
-        elif cmd == "byudzhet":
+        elif cmd == "budget":
             self.cmd_set_number(chat_id, "budget", arg, "Бюджет, ₽")
-        elif cmd == "porog":
+        elif cmd == "threshold":
             self.cmd_set_number(chat_id, "switch_threshold", arg, "Порог режима A/B, ₽")
-        elif cmd == "balans":
+        elif cmd == "balance":
             self.cmd_balance(chat_id, arg)
-        elif cmd == "prioritet":
+        elif cmd == "priority":
             self.cmd_priority(chat_id, arg)
-        elif cmd == "voprosy":
+        elif cmd == "questions":
             self.cmd_questions(chat_id, arg)
         elif cmd == "manifest":
             self.cmd_manifest(chat_id, arg)
-        elif cmd == "sbros":
+        elif cmd == "reset":
             self.state.clear_messages(chat_id)
             self.send(chat_id, "Список продуктов сброшен. Со старой корзиной больше не работаем.")
-        elif cmd == "nastroyki":
+        elif cmd == "settings":
             self.send(chat_id, self.settings_text(chat_id))
-        elif cmd == "triggery":
+        elif cmd == "triggers":
             self.cmd_triggers(chat_id, arg)
         elif cmd == "accounts":
             self.cmd_accounts(chat_id, arg)
         else:
-            self.send(chat_id, "Неизвестная команда. /pomoshch")
+            self.send(chat_id, "Неизвестная команда. /help")
 
     # ---------- helpers ----------
     def send(self, chat_id: int, text: str, **kwargs):
@@ -294,8 +283,8 @@ class GroceryBot:
     def help_text(self) -> str:
         lines = ["Я собираю продукты в ВкусВилле и Ленте по вашим сообщениям.",
                  "Пишите по одному продукту в сообщении, например: «говядина».",
-                 "Запуск: среда/суббота 14:30 или команда /sobiray (слово «Собирай»).",
-                 "По-русски тоже можно: /собирай, /настройки, /магазины, /адрес …",
+                 "Запуск: среда/суббота 14:30 или команда /collect (слово «Собирай»).",
+                 "Меню кнопками: /menu. По-русски тоже можно: /меню, /собирай, /настройки, /магазины, /адрес …",
                  "", "Команды:"]
         lines += [f"/{c} — {d}" for c, d in COMMANDS]
         return "\n".join(lines)
@@ -480,7 +469,7 @@ class GroceryBot:
         if not arg or arg.strip().lower() == "show":
             sch = p.get("schedule") or {}
             self.send(chat_id, f"Расписание: {','.join(sch.get('days') or [])} в {sch.get('time')}. "
-                               f"Команда: /sobiray. Предполёт: за {p.get('loved_product_preflight', {}).get('hours_before', 24)} ч. "
+                               f"Команда: /collect. Предполёт: за {p.get('loved_product_preflight', {}).get('hours_before', 24)} ч. "
                                f"Изменить: /triggery wed,sat 15:00")
             return
         toks = arg.split()

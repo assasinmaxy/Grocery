@@ -64,7 +64,7 @@ def test_bot_profile_persistence_via_chat(monkeypatch):
         sent_profiles.append(content.decode())
         return {"ok": True, "result": {"message_id": 42, "document": {"file_id": "f42"}}}
     api.send_document = fake_doc
-    bot.cmd(1, {}, "/byudzhet 6500")
+    bot.cmd(1, {}, "/budget 6500")
     assert sent_profiles and "budget: 6500" in sent_profiles[-1]
 
 def test_bot_handle_update_message():
@@ -78,7 +78,7 @@ def test_bot_handle_update_message():
 def test_bot_skips_bot_and_command_messages():
     bot, api = make_bot()
     upd = {"update_id": 1, "message": {"message_id": 8, "chat": {"id": -100, "type": "supergroup"},
-                                       "from": {"id": 1, "username": "u"}, "text": "/pomoshch"}}
+                                       "from": {"id": 1, "username": "u"}, "text": "/help"}}
     bot.handle_update(upd)
     assert bot.state.get_messages(-100) == []
     assert api.sent

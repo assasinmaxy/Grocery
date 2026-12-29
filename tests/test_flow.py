@@ -22,8 +22,8 @@ def test_profile_restored_after_restart():
         stored[chat_id] = content
         return {"ok": True, "result": {"message_id": 42, "document": {"file_id": "f42"}}}
     api.send_document = fake_doc
-    bot1.cmd(1, {}, "/byudzhet 6500")
-    bot1.cmd(1, {}, "/adres Москва, Тверская 1")
+    bot1.cmd(1, {}, "/budget 6500")
+    bot1.cmd(1, {}, "/address Москва, Тверская 1")
     # fake getChat/getFile/download_file for the new bot instance
     api.get_chat = lambda chat_id: {"pinned_message": {"message_id": 42, "document": {"file_id": "f42"}}}
     api.get_file = lambda fid: {"file_path": "p/f"}
@@ -41,7 +41,7 @@ def test_mode_b_balancing_two_carts():
     bot, api, vv, ln = _bot_with(vv_cat, ln_cat)
     for i, k in enumerate(["a", "b", "c", "d"], start=1):
         bot.state.save_message(1, i, "u", k)
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     # totals: vv=4000, lenta=3200 -> S=3200 > 3000, diff=800 > 300 -> balancing
     assert len(vv.carts) >= 1 and len(ln.carts) >= 1
 
@@ -53,7 +53,7 @@ def test_mode_b_small_diff_goes_vv():
     bot, api, vv, ln = _bot_with(vv_cat, ln_cat)
     for i, k in enumerate(["a", "b", "c", "d"], start=1):
         bot.state.save_message(1, i, "u", k)
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert len(vv.carts) == 1 and len(ln.carts) == 0
 
 
@@ -63,7 +63,7 @@ def test_mode_a_missing_cart_warns_and_offers_choice():
                                  {"говядина": [_prod(3, 1000)]})
     bot.state.save_message(1, 1, "u", "говядина")
     bot.state.save_message(1, 2, "u", "хлеб")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     txt = api.sent[-1][1]
     assert "ВкусВилл" in txt or "Лента" in txt
 
@@ -78,38 +78,38 @@ def test_401_handling_message():
     ln = SeqProvider("lenta", "Лента", {"говядина": [_prod(2, 100)]})
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api)
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert api.sent
 
 
 def test_unknown_store_ignored():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/magaziny unknown")
+    bot.cmd(1, {}, "/stores unknown")
     assert bot.profile(1)["stores"] == ["vkusvill", "lenta"] or "Нет таких" in api.sent[-1][1]
 
 
 def test_address_without_arg_prompt():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/adres")
+    bot.cmd(1, {}, "/address")
     assert "Напишите" in api.sent[-1][1]
 
 
 def test_budget_bad_value_keeps_old():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/byudzhet abc")
+    bot.cmd(1, {}, "/budget abc")
     assert bot.profile(1)["budget"] == 5000
 
 
 def test_balance_no_args_shows():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/balans")
+    bot.cmd(1, {}, "/balance")
     assert "vkusvill" in api.sent[-1][1]
 
 
 def test_questions_default_all():
     bot, api, vv, ln = _bot_with({}, {})
     assert bot.profile(1)["question_level"] == "all"
-    bot.cmd(1, {}, "/voprosy")
+    bot.cmd(1, {}, "/questions")
     assert "all" in api.sent[-1][1]
 
 
@@ -122,19 +122,19 @@ def test_manifest_reset():
 
 def test_triggers_info():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/triggery")
+    bot.cmd(1, {}, "/triggers")
     assert "Расписание" in api.sent[-1][1]
 
 
 def test_settings_info():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/nastroyki")
+    bot.cmd(1, {}, "/settings")
     assert "Бюджет" in api.sent[-1][1] or "Чат" in api.sent[-1][1]
 
 
 def test_profile_cmd():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/profil")
+    bot.cmd(1, {}, "/profile")
     assert "chat_id" in api.sent[-1][1]
 
 
@@ -150,7 +150,7 @@ def test_mode_a_no_full_cart_offers_choice():
                                  {"хлеб": [_prod(2, 50)]})
     bot.state.save_message(1, 1, "u", "говядина")
     bot.state.save_message(1, 2, "u", "хлеб")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     txt = api.sent[-1][1]
     assert "Полной корзины нет" in txt and "хлеб" in txt
     assert 1 in bot.pending
@@ -160,7 +160,7 @@ def test_choose_callback_creates_cart():
                                  {"хлеб": [_prod(2, 50)]})
     bot.state.save_message(1, 1, "u", "говядина")
     bot.state.save_message(1, 2, "u", "хлеб")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     bot.handle_callback({"id": "c", "data": "choose:vkusvill", "message": {"chat": {"id": 1}, "message_id": 5}})
     assert any("ВкусВилл" in t for _, t in api.sent)
 
@@ -173,7 +173,7 @@ def test_401_asks_and_wait():
     ln = SeqProvider("lenta", "Лента", {"говядина": [_prod(2, 100)]})
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api)
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert "401" in api.sent[-1][1]
     assert bot.pending.get(1, {}).get("kind") == "auth"
     bot.handle_callback({"id": "c2", "data": "auth:continue:vkusvill", "message": {"chat": {"id": 1}, "message_id": 6}})
@@ -192,7 +192,7 @@ def test_401_wait_schedules_retry(monkeypatch):
         calls["chat"] = chat_id; calls["delay"] = delay
     monkeypatch.setattr(bot, "schedule_retry", fake_retry)
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     bot.handle_callback({"id": "c3", "data": "auth:wait:vkusvill", "message": {"chat": {"id": 1}, "message_id": 7}})
     assert calls == {"chat": 1, "delay": 3600}
 

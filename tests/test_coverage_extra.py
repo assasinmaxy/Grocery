@@ -102,7 +102,7 @@ def test_followup_with_llm_intent():
                    json.dumps({"intent": "add", "products": ["хлеб"], "note": ""})])
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api, llm=llm)
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     bot.handle_followup(1, "и ещё кое-что", {"message_id": 2})
     assert any("Добавляю" in t for _, t in api.sent)
 
@@ -114,7 +114,7 @@ def test_llm_parse_falls_back_on_error():
     llm = FakeLLM(["not a json at all"])
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api, llm=llm)
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert api.sent and ("ВкусВилл" in api.sent[-1][1] or "Лента" in api.sent[-1][1])
 
 
@@ -125,7 +125,7 @@ def test_choose_candidate_llm_error_is_swallowed():
     llm = FakeLLM([])  # chat returns "[]" -> choose None
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api, llm=llm)
     bot.state.save_message(1, 1, "u", "молоко")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert api.sent
 
 
@@ -135,7 +135,7 @@ def test_manifest_forbidden_removed_from_candidates():
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=FakeAPI())
     bot.profile(1)["manifest"] = [{"item": "говядина", "level": "forbidden"}]
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     # forbidden -> nothing found in either store
     assert "Не удалось подобрать" in bot.api.sent[-1][1] if bot.api.sent else True
 
@@ -149,7 +149,7 @@ def test_manifest_boosted_changes_choice():
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api)
     bot.profile(1)["manifest"] = [{"item": "особая", "level": "boosted"}]
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert vv.carts and vv.carts[0][0]["name"] == "Говядина особая"
 
 

@@ -53,7 +53,7 @@ def test_llm_parse_in_bot_and_warnings():
     ])
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api, llm=llm)
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     txt = api.sent[-1][1]
     assert "использован аналог" in txt
     assert bot.llm_calls >= 2
@@ -65,7 +65,7 @@ def test_followup_new_list_after_cart():
     ln = SeqProvider("lenta", "Лента", {"говядина": [_prod(3, 1000)], "хлеб": [_prod(4, 50)]})
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api)
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     bot.handle_update({"update_id": 2, "message": {"message_id": 2, "chat": {"id": 1, "type": "group"},
                                                    "from": {"id": 1, "username": "u"}, "text": "молоко"}})
     msgs = bot.state.get_messages(1)
@@ -78,7 +78,7 @@ def test_followup_add_extends_cart():
     ln = SeqProvider("lenta", "Лента", {"говядина": [_prod(3, 1000)], "хлеб": [_prod(4, 50)]})
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api)
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     before = len(api.sent)
     bot.handle_update({"update_id": 2, "message": {"message_id": 2, "chat": {"id": 1, "type": "group"},
                                                    "from": {"id": 1, "username": "u"}, "text": "добавь в заказ хлеб"}})
@@ -92,7 +92,7 @@ def test_followup_refine_triggers_rebuild():
     ln = SeqProvider("lenta", "Лента", {"говядина": [_prod(3, 1000)]})
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api)
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     n = len(api.sent)
     bot.handle_update({"update_id": 2, "message": {"message_id": 2, "chat": {"id": 1, "type": "group"},
                                                    "from": {"id": 1, "username": "u"}, "text": "убери говядину"}})

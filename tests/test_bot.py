@@ -43,18 +43,18 @@ def make_bot():
 
 def test_help():
     bot, api = make_bot()
-    bot.cmd(1, {}, "/pomoshch")
+    bot.cmd(1, {}, "/help")
     assert api.sent and "Команды" in api.sent[0][1]
 
 def test_sobiray_no_messages_silent():
     bot, api = make_bot()
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert api.sent == []
 
 def test_sobiray_creates_cart():
     bot, api = make_bot()
     bot.state.save_message(1, 10, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert any("vkusvill" in t.lower() or "вкусвилл" in t.lower() or "example/cart" in t for _, t in api.sent)
 
 def test_stores_toggle():
@@ -66,7 +66,7 @@ def test_stores_toggle():
 def test_reset_clears():
     bot, api = make_bot()
     bot.state.save_message(1, 10, "u", "говядина")
-    bot.cmd(1, {}, "/sbros")
+    bot.cmd(1, {}, "/reset")
     assert bot.state.get_messages(1) == []
 
 
@@ -117,25 +117,25 @@ def test_mode_a_small_order_picks_lenta_when_cheaper_by_more_than_300():
     # S <= 3000; diff 500 > 300 -> Lenta
     bot, api, vv, ln = _bot_with({"говядина": [_prod(1, 1000)]}, {"говядина": [_prod(2, 500)]})
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert "Лента" in api.sent[-1][1] and "₽" in api.sent[-1][1]
 
 def test_mode_a_diff_le_300_picks_vv():
     bot, api, vv, ln = _bot_with({"говядина": [_prod(1, 1000)]}, {"говядина": [_prod(2, 800)]})
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert "ВкусВилл" in api.sent[-1][1]
 
 def test_empty_messages_silence():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert api.sent == []
 
 def test_multi_product_in_one_message_buys_all_and_scolds():
     bot, api, vv, ln = _bot_with({"говядина": [_prod(1, 100)], "молоко": [_prod(2, 50)]},
                                  {"говядина": [_prod(3, 100)], "молоко": [_prod(4, 50)]})
     bot.state.save_message(1, 1, "u", "говядина, молоко")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     txt = api.sent[-1][1]
     assert "ВкусВилл" in txt or "Лента" in txt
 
@@ -143,15 +143,15 @@ def test_dedup_two_messages_one_position():
     bot, api, vv, ln = _bot_with({"говядина": [_prod(1, 1000)]}, {"говядина": [_prod(2, 1000)]})
     bot.state.save_message(1, 1, "a", "говядина")
     bot.state.save_message(1, 2, "b", "говядина")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     # only one product search -> one item in cart
     assert sum(len(c) for c in vv.carts + ln.carts) == 1
 
 def test_reset_then_new_list():
     bot, api, vv, ln = _bot_with({"говядина": [_prod(1, 100)]}, {"говядина": [_prod(2, 100)]})
     bot.state.save_message(1, 1, "u", "говядина")
-    bot.cmd(1, {}, "/sbros")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/reset")
+    bot.cmd(1, {}, "/collect")
     assert api.sent[-1][1] == "Список продуктов сброшен. Со старой корзиной больше не работаем." or "ВкусВилл" not in api.sent[-1][1]
 
 def test_manifest_boosted_and_forbidden():
@@ -164,27 +164,27 @@ def test_manifest_boosted_and_forbidden():
 
 def test_stores_switch():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/magaziny lenta")
+    bot.cmd(1, {}, "/stores lenta")
     assert bot.profile(1)["stores"] == ["lenta"]
 
 def test_budget_set():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/byudzhet 7000")
+    bot.cmd(1, {}, "/budget 7000")
     assert bot.profile(1)["budget"] == 7000
 
 def test_question_level():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/voprosy critical")
+    bot.cmd(1, {}, "/questions critical")
     assert bot.profile(1)["question_level"] == "critical"
 
 def test_balance_set():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/balans vkusvill 1500 lenta 1000")
+    bot.cmd(1, {}, "/balance vkusvill 1500 lenta 1000")
     assert bot.profile(1)["balance_min_cart"] == {"vkusvill": 1500.0, "lenta": 1000.0}
 
 def test_priority():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/prioritet lenta vkusvill")
+    bot.cmd(1, {}, "/priority lenta vkusvill")
     assert bot.profile(1)["store_priority"] == ["lenta", "vkusvill"]
 
 def test_unknown_command():
@@ -194,7 +194,7 @@ def test_unknown_command():
 
 def test_address():
     bot, api, vv, ln = _bot_with({}, {})
-    bot.cmd(1, {}, "/adres Москва, ул. Ленина, 1")
+    bot.cmd(1, {}, "/address Москва, ул. Ленина, 1")
     assert "Ленина" in bot.profile(1)["address"]
 
 def test_schedule_triggers_run():

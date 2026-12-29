@@ -101,7 +101,7 @@ def test_bot_parse_wishes_with_llm_weights():
                                 "source_message_id": 1}]), "[]"])
     bot = GroceryBot(token="x", db_path=":memory:", api=api, providers={"vkusvill": vv, "lenta": ln}, llm=llm)
     bot.state.save_message(1, 1, "u", "молоко 1 л")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert api.sent
 
 
@@ -114,7 +114,7 @@ def test_bot_llm_check_cart_exception_sets_empty_warnings():
     llm = BoomLLM([json.dumps([{"name": "хлеб", "qty": 1, "unit": "шт", "source_message_id": 1}])])
     bot = GroceryBot(token="x", db_path=":memory:", api=api, providers={"vkusvill": vv, "lenta": ln}, llm=llm)
     bot.state.save_message(1, 1, "u", "хлеб")
-    bot.cmd(1, {}, "/sobiray")
+    bot.cmd(1, {}, "/collect")
     assert api.sent
 
 
