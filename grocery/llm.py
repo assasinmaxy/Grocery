@@ -127,3 +127,101 @@ class LLMClient:
         d = self._json(raw)
         lvl = d.get("level")
         return lvl if lvl in ("all", "important", "critical") else "important"
+
+    # ---------- 6) batch query expansion (fresh context, 1 call per cart build) ----------
+    def expand_queries(self, wishes: List[str]) -> List[str]:
+        """Expand short user wishes into clear store search queries in ONE LLM call.
+
+        Fresh context: no prior conversation history is sent.
+        """
+        if not wishes:
+            return []
+        sys = (
+            "Ты — помощник по поиску продуктов в онлайн-магазинах (ВкусВилл, Лента).\n"
+            "Задача: за один запрос преобразовать каждую короткую просьбу пользователя в "
+            "точный поисковый запрос для каталога магазина (по-русски, 2–6 слов, существительное "
+            "на первом месте, без лишних предлогов и оценочных слов вроде 'недорогой', 'вкусный').\n"
+            "Правила:\n"
+            "1. Ставь главный продукт первым словом: 'яблоки' -> 'яблоки свежие', "
+            "'куриные ножки на косточке 2 кг' -> 'голень куриная', "
+            "'очень острый соус недорогой' -> 'соус острый чили', "
+            "'виноград без косточек' -> 'виноград кишмиш без косточек', "
+            "'сыр моцарелла в рассоле кусочками' -> 'сыр моцарелла в рассоле мини', "
+            "'молоко 10 пачек северная долина' -> 'молоко северная долина', "
+            "'лук замороженный' -> 'лук репчатый замороженный'.\n"
+            "2. Сохраняй бренд, сорт, жирность и форму, если они указаны.\n"
+            "3. Убирай количество/цену ('10 пачек', '3 кг', 'до 200 руб', 'недорогой').\n"
+            "4. Не добавляй категории, которых нет в магазине, и не выдумывай бренды.\n"
+            "Верни СТРОГО JSON-массив строк той же длины и в том же порядке, что и входной список. "
+            "Никаких пояснений вне JSON."
+        )
+        raw = self.chat([
+            {"role": "system", "content": sys},
+            {"role": "user", "content": json.dumps({"wishes": wishes}, ensure_ascii=False)},
+        ])
+        data = self._json(raw)
+        if not isinstance(data, list) or len(data) != len(wishes):
+            raise LLMError("expand_queries: expected array of same length")
+        return [str(x).strip() or wishes[i] for i, x in enumerate(data)]
+
+    # ---------- 7) iterative post-build cart review (fresh context) ----------
+    def review_cart(self, wishes: List[str], cart: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Verify that every item in the assembled cart matches what the user requested.
+
+        Fresh context: no prior conversation history is sent.
+        Returns: {"ok": bool, "replacements": [{"index": int (1-based), "query": str, "reason": str}]}
+        """
+        if not cart:
+            return {"ok": True, "replacements": []}
+        sys = (
+            "Ты — строгий контролёр качества продуктовой корзины (ВкусВилл, Лента).\n"
+            "Тебе даны: список пожеланий пользователя и фактически собранная корзина "
+            "(с 1-базовыми номерами позиций index).\n"
+            "Задача: проверить каждую позицию — действительно ли товар в корзине является тем, "
+            "что просил пользователь.\n"
+            "Что считать ОШИБКОЙ (требуется замена):\n"
+            "- другой тип товара (напр. 'сок с печеньем' вместо 'печенье', 'приправа для картофеля' "
+            "вместо 'картофель', 'лимонад мандарин' вместо 'мандарины', 'корм для кошек' вместо 'соус', "
+            "'бальзам для волос' вместо 'острый соус', 'лепёшка с луком' вместо 'лук замороженный', "
+            "'яйцо куриное' вместо 'куриные ножки', 'машинное масло' вместо 'сливочное масло');\n"
+            "- консервы/сироп вместо свежих фруктов/овощей (напр. 'мандарины в сиропе' вместо 'мандарины');\n"
+            "- перепелиное яйцо вместо обычного 'яйцо' (если не просили перепелиное);\n"
+            "- сосиски вместо 'сардельки', другой бренд когда бренд указан явно (если его реально можно найти);\n"
+            "- невыполненное явное условие ('замороженный', 'без косточек', 'в рассоле', 'острый').\n"
+            "Что НЕ считать ошибкой:\n"
+            "- обычное отличие веса/фасовки/жирности (если пользователь не указал конкретную);\n"
+            "- синонимичные названия одного продукта (напр. 'голень куриная' для 'куриные ножки на косточке', "
+            "'пельмени Бульмени' для 'Бульмени').\n"
+            "Формат ответа — СТРОГО JSON:\n"
+            "Если всё в порядке: {\"ok\": true, \"replacements\": []}\n"
+            "Если есть ошибки: {\"ok\": false, \"replacements\": [{\"index\": <1-based номер>, "
+            "\"query\": \"<новый точный поисковый запрос для каталога магазина, 2-5 слов>\", "
+            "\"reason\": \"<кратко почему>\"}]}.\n"
+            "Никаких пояснений вне JSON."
+        )
+        raw = self.chat([
+            {"role": "system", "content": sys},
+            {"role": "user", "content": json.dumps({"wishes": wishes, "cart": cart}, ensure_ascii=False)},
+        ])
+        d = self._json(raw)
+        if not isinstance(d, dict):
+            raise LLMError("review_cart: expected object")
+        ok = bool(d.get("ok"))
+        repls = d.get("replacements") or []
+        if not isinstance(repls, list):
+            repls = []
+        clean_repls = []
+        for r in repls:
+            if not isinstance(r, dict):
+                continue
+            idx = r.get("index")
+            q = str(r.get("query") or "").strip()
+            if isinstance(idx, int) and idx >= 1 and q:
+                clean_repls.append({
+                    "index": idx,
+                    "query": q,
+                    "reason": str(r.get("reason") or "").strip(),
+                })
+        if clean_repls:
+            ok = False
+        return {"ok": ok, "replacements": clean_repls}

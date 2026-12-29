@@ -1300,8 +1300,11 @@ class GroceryBot:
         if progress_mid is None:
             try:
                 res = self.api.call_json("sendMessage", {"chat_id": chat_id, "text": text})
-                if isinstance(res, dict) and res.get("message_id"):
-                    return res["message_id"]
+                if isinstance(res, dict):
+                    msg = res.get("result") if isinstance(res.get("result"), dict) else res
+                    mid = msg.get("message_id")
+                    if mid:
+                        return int(mid)
             except Exception:
                 return None
             return None
@@ -1352,6 +1355,19 @@ class GroceryBot:
             wishes = [w for w in det_wishes if not w.unclear]
         if not wishes:
             return
+        # expand search queries with LLM (1 batch call, fresh context)
+        if self.llm and wishes and hasattr(self.llm, "expand_queries"):
+            self._update_progress(chat_id, progress_mid, "Сборка корзины: уточнение поисковых запросов...")
+            try:
+                self.llm_calls += 1
+                raw_names = [w.text or w.name for w in wishes]
+                expanded = self.llm.expand_queries(raw_names)
+                for w, q in zip(wishes, expanded):
+                    if q and isinstance(q, str) and q.strip():
+                        w.search_query = q.strip()
+            except Exception:
+                traceback.print_exc()
+
         stores = p["stores"]
         totals: Dict[str, float] = {}
         picks: Dict[str, List[dict]] = {}
@@ -1367,12 +1383,15 @@ class GroceryBot:
             miss = []
             pool = int(p.get("search_pool_size") or 50)
             for idx_w, w in enumerate(wishes, 1):
+                search_q = getattr(w, "search_query", None) or w.name
                 self._update_progress(
                     chat_id, progress_mid,
                     f"Сборка корзины: поиск в {prov.name} ({idx_w}/{len(wishes)}) — {w.name}"
                 )
                 try:
-                    res = self._search_pool(prov, w.name, pool)
+                    res = self._search_pool(prov, search_q, pool)
+                    if not res and search_q != w.name:
+                        res = self._search_pool(prov, w.name, pool)
                 except Exception as e:
                     if "401" in str(e):
                         auth_failed.append(sid)
@@ -1387,25 +1406,13 @@ class GroceryBot:
                     miss.append(w.name)
                     continue
                 best = ordered[0]
-                if self.llm and len(ordered) > 1 and w.brand is None and len(ordered[0].get("name") or "") and (w.fat is None):
-                    r0 = ordered[0].get("rating") or {}
-                    r1 = ordered[1].get("rating") or {}
-                    s0 = rating_score(r0.get("average"), r0.get("count")) or 0
-                    s1 = rating_score(r1.get("average"), r1.get("count")) or 0
-                    if best_tier == 0 and s0 > 0 and s1 > 0 and abs(s0 - s1) < 0.05 and self.llm_calls < 5:
-                        try:
-                            self.llm_calls += 1
-                            idx = self.llm.choose_candidate(w.name, ordered[:5])
-                            if idx is not None and idx < len(ordered):
-                                best = ordered[idx]
-                        except Exception:
-                            traceback.print_exc()
                 price = best.get("price") or 0
                 q = compute_order_qty(w, best)
                 wkey = self._wish_key(w)
                 items.append({
                     "id": best["id"], "q": q, "name": best.get("name"), "price": price,
                     "url": best.get("url"), "key": wkey, "tier": best_tier, "store": sid,
+                    "wish_name": w.name, "wish_text": w.text or w.name,
                 })
                 if len(ordered) > 1 and wkey not in alternatives_by_key:
                     alternatives_by_key[wkey] = [
@@ -1417,6 +1424,94 @@ class GroceryBot:
                 totals[sid] = total
                 picks[sid] = items
             missing[sid] = miss
+
+        # Iterative LLM post-review & replacement loop (up to 5 iterations, fresh context)
+        llm_unresolved_keys: set = set()
+        if self.llm and picks and hasattr(self.llm, "review_cart"):
+            for sid in list(picks.keys()):
+                prov = self.providers.get(sid)
+                if not prov:
+                    continue
+                pool = int(p.get("search_pool_size") or 50)
+                wish_list = [w.text or w.name for w in wishes]
+                ok = False
+                last_bad: Dict[str, str] = {}
+                for it_num in range(1, 6):
+                    self._update_progress(
+                        chat_id, progress_mid,
+                        f"Сборка корзины: проверка {prov.name} (итерация {it_num}/5)..."
+                    )
+                    try:
+                        self.llm_calls += 1
+                        cart_view = [
+                            {"index": i + 1, "wish": it.get("wish_text") or it.get("wish_name"), "name": it.get("name"), "qty": it.get("q"), "price": it.get("price")}
+                            for i, it in enumerate(picks[sid])
+                        ]
+                        review = self.llm.review_cart(wish_list, cart_view)
+                    except Exception:
+                        traceback.print_exc()
+                        ok = True
+                        break
+                    if review.get("ok"):
+                        ok = True
+                        break
+                    repls = review.get("replacements") or []
+                    if not repls:
+                        ok = True
+                        break
+                    last_bad = {}
+                    replaced_any = False
+                    for r in repls:
+                        idx = r.get("index")
+                        new_q = (r.get("query") or "").strip()
+                        if not isinstance(idx, int) or idx < 1 or idx > len(picks[sid]) or not new_q:
+                            continue
+                        cur_it = picks[sid][idx - 1]
+                        last_bad[cur_it["key"]] = r.get("reason") or "не соответствует запросу"
+                        w_match = next((w for w in wishes if self._wish_key(w) == cur_it["key"]), None)
+                        try:
+                            cands = self._search_pool(prov, new_q, pool)
+                        except Exception:
+                            cands = []
+                        if not cands:
+                            continue
+                        if w_match is not None:
+                            old_name = w_match.name
+                            w_match.name = new_q
+                            ordered, best_tier = rank_candidates(w_match, cands, p.get("manifest") or [])
+                            w_match.name = old_name
+                        else:
+                            ordered, best_tier = cands, 0
+                        if not ordered:
+                            continue
+                        best = ordered[0]
+                        if best["id"] != cur_it["id"]:
+                            price = best.get("price") or 0
+                            q_amt = compute_order_qty(w_match, best) if w_match else cur_it["q"]
+                            picks[sid][idx - 1] = {
+                                **cur_it,
+                                "id": best["id"],
+                                "name": best.get("name"),
+                                "price": price,
+                                "q": q_amt,
+                                "url": best.get("url"),
+                                "tier": best_tier,
+                            }
+                            if len(ordered) > 1:
+                                alternatives_by_key[cur_it["key"]] = [
+                                    {"id": c["id"], "name": c.get("name"), "price": c.get("price") or 0, "url": c.get("url"), "store": sid}
+                                    for c in ordered[1:6]
+                                ]
+                            replaced_any = True
+                    totals[sid] = sum((it.get("price") or 0) * (it.get("q") or 1) for it in picks[sid])
+                    if not replaced_any:
+                        break
+                if not ok and last_bad:
+                    llm_unresolved_keys.update(last_bad.keys())
+                    for k in last_bad:
+                        for it in picks[sid]:
+                            if it["key"] == k and it.get("tier", 0) < 3:
+                                it["tier"] = 3
 
         self._update_progress(chat_id, progress_mid, "Сборка корзины: расчёт корзин...")
         need_cart_check = (
@@ -1585,7 +1680,7 @@ class GroceryBot:
             store[qid] = dict(q)
             kb = {"inline_keyboard": [[
                 {"text": "Да", "callback_data": f"q:{qid}:yes"},
-                {"text": "Нет", "callback_data": f"q:{qid}:no"},
+                {"text": "Убрать", "callback_data": f"q:{qid}:no"},
                 {"text": "Замена", "callback_data": f"q:{qid}:alt"},
             ]]}
             self.send(chat_id, q["text"], reply_markup=kb)
@@ -1605,11 +1700,17 @@ class GroceryBot:
             })
             store.pop(qid, None)
         elif action == "no":
-            self.set_manifest_item(chat_id, q["chosen_name"], "forbidden")
+            # Just remove this item from the cart — do NOT add it to the stop-list!
+            lc = self.last_cart.get(chat_id)
+            if lc and isinstance(lc.get("items"), list):
+                lc["items"] = [
+                    it for it in lc["items"]
+                    if not (it.get("key") == q.get("key") and it.get("id") == q.get("chosen_id"))
+                ]
             self.api.call_json("editMessageText", {
                 "chat_id": chat_id,
                 "message_id": message_id,
-                "text": f"Отклонено и добавлено в стоп-лист: {q['chosen_name']}",
+                "text": f"Убрано из корзины: {q['chosen_name']}",
             })
             store.pop(qid, None)
         elif action == "alt":
@@ -1631,7 +1732,7 @@ class GroceryBot:
             )
             kb = {"inline_keyboard": [[
                 {"text": "Да", "callback_data": f"q:{qid}:yes"},
-                {"text": "Нет", "callback_data": f"q:{qid}:no"},
+                {"text": "Убрать", "callback_data": f"q:{qid}:no"},
                 {"text": "Замена", "callback_data": f"q:{qid}:alt"},
             ]]}
             self.api.call_json("editMessageText", {
@@ -1757,18 +1858,98 @@ class GroceryBot:
             if run_date:
                 self.state.add_preflight(chat_id, "", None, "no_wishes", run_date=run_date)
             return None
-        best, best_cost = None, -1.0
-        for w in wishes:
+        if self.llm and wishes:
             try:
-                res = self._search_pool(prov, w.name, int(p.get("search_pool_size") or 50))
+                expanded = self.llm.expand_queries([w.text or w.name for w in wishes])
+                for w, q in zip(wishes, expanded):
+                    if q and isinstance(q, str) and q.strip():
+                        w.search_query = q.strip()
+            except Exception:
+                traceback.print_exc()
+        vv_items = []
+        pool = int(p.get("search_pool_size") or 50)
+        for w in wishes:
+            search_q = getattr(w, "search_query", None) or w.name
+            try:
+                res = self._search_pool(prov, search_q, pool)
+                if not res and search_q != w.name:
+                    res = self._search_pool(prov, w.name, pool)
             except Exception:
                 res = []
             if not res:
                 continue
-            top = sorted(res, key=lambda c: -(c.get("price") or 0))[0]
-            cost = (top.get("price") or 0) * (w.qty or 1)
+            ordered, best_tier = rank_candidates(w, res, p.get("manifest") or [])
+            if not ordered:
+                continue
+            top = ordered[0]
+            q_amt = compute_order_qty(w, top)
+            vv_items.append({
+                "id": top.get("id"),
+                "name": top.get("name"),
+                "price": top.get("price") or 0,
+                "url": top.get("url") or "",
+                "q": q_amt,
+                "key": self._wish_key(w),
+                "wish_name": w.name,
+                "wish_text": w.text or w.name,
+                "tier": best_tier,
+            })
+        if self.llm and vv_items:
+            wish_list = [w.text or w.name for w in wishes]
+            for _it in range(5):
+                try:
+                    cart_view = [
+                        {"index": i + 1, "wish": it["wish_text"], "name": it["name"], "qty": it["q"], "price": it["price"]}
+                        for i, it in enumerate(vv_items)
+                    ]
+                    review = self.llm.review_cart(wish_list, cart_view)
+                except Exception:
+                    break
+                if review.get("ok"):
+                    break
+                repls = review.get("replacements") or []
+                if not repls:
+                    break
+                replaced_any = False
+                for r in repls:
+                    idx = r.get("index")
+                    new_q = (r.get("query") or "").strip()
+                    if not isinstance(idx, int) or idx < 1 or idx > len(vv_items) or not new_q:
+                        continue
+                    cur = vv_items[idx - 1]
+                    try:
+                        cands = self._search_pool(prov, new_q, pool)
+                    except Exception:
+                        cands = []
+                    if not cands:
+                        continue
+                    w_match = next((w for w in wishes if self._wish_key(w) == cur["key"]), None)
+                    if w_match is not None:
+                        old_n = w_match.name
+                        w_match.name = new_q
+                        ordered, best_tier = rank_candidates(w_match, cands, p.get("manifest") or [])
+                        w_match.name = old_n
+                    else:
+                        ordered, best_tier = cands, 0
+                    if ordered and ordered[0].get("id") != cur["id"]:
+                        top = ordered[0]
+                        vv_items[idx - 1] = {
+                            **cur,
+                            "id": top.get("id"),
+                            "name": top.get("name"),
+                            "price": top.get("price") or 0,
+                            "url": top.get("url") or "",
+                            "q": compute_order_qty(w_match, top) if w_match else cur["q"],
+                            "tier": best_tier,
+                        }
+                        replaced_any = True
+                if not replaced_any:
+                    break
+        best, best_cost = None, -1.0
+        for it in vv_items:
+            cost = (it.get("price") or 0) * (it.get("q") or 1)
             if cost > best_cost:
-                best, best_cost = top, cost
+                best, best_cost = it, cost
         if not best:
             if run_date:
                 self.state.add_preflight(chat_id, "", None, "not_found", run_date=run_date)

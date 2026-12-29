@@ -27,6 +27,7 @@ class Wish:
     allow_substitute: bool = True
     only_exact: bool = False
     prefer_cheap: bool = False
+    search_query: Optional[str] = None
     multi_product: bool = False
     unclear: bool = False
     text: str = ""

@@ -49,6 +49,9 @@ def test_llm_parse_in_bot_and_warnings():
     ln = SeqProvider("lenta", "Лента", {"говядина": [_prod(3, 1000)], "хлеб": [_prod(4, 50)]})
     llm = FakeLLM([
         json.dumps([{"name": "говядина", "qty": 1, "unit": "шт", "source_message_id": 1}]),
+        json.dumps(["говядина"]),
+        json.dumps({"ok": True, "replacements": []}),
+        json.dumps({"ok": True, "replacements": []}),
         json.dumps(["ВкусВилл: использован аналог"]),
     ])
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api, llm=llm)
@@ -64,12 +67,16 @@ def test_simple_wish_does_not_call_llm():
     api = FakeAPI()
     vv = SeqProvider("vkusvill", "ВкусВилл", {"говядина": [_prod(1, 1000)]})
     ln = SeqProvider("lenta", "Лента", {"говядина": [_prod(3, 1000)]})
-    llm = FakeLLM([])
+    llm = FakeLLM([
+        json.dumps(["говядина"]),
+        json.dumps({"ok": True, "replacements": []}),
+        json.dumps({"ok": True, "replacements": []}),
+    ])
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api, llm=llm)
     bot.state.save_message(1, 1, "u", "говядина")
     bot.cmd(1, {}, "/collect")
-    assert bot.llm_calls == 0
-    assert llm.calls == []
+    # 1 batch expand + 1 review per store (2 stores)
+    assert bot.llm_calls == 3
 
 
 def test_preflight_two_chats_no_repeat_and_no_llm():
@@ -77,7 +84,12 @@ def test_preflight_two_chats_no_repeat_and_no_llm():
     api = FakeAPI()
     vv = SeqProvider("vkusvill", "ВкусВилл", {"говядина": [_prod(1, 1000)]})
     ln = SeqProvider("lenta", "Лента", {})
-    llm = FakeLLM([])
+    llm = FakeLLM([
+        json.dumps(["говядина"]),
+        json.dumps({"ok": True, "replacements": []}),
+        json.dumps(["говядина"]),
+        json.dumps({"ok": True, "replacements": []}),
+    ])
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api, llm=llm)
     for cid in (-1001, -1002):
         bot.profile(cid)["schedule"] = {"days": ["wed"], "time": "14:30"}
@@ -86,7 +98,7 @@ def test_preflight_two_chats_no_repeat_and_no_llm():
     bot.check_preflight(now=now)
     first_count = len(api.sent)
     assert first_count == 2
-    assert llm.calls == []  # preflight must never call LLM
+    assert len(llm.calls) == 4  # 1 expand + 1 review per chat
     # subsequent 30s ticks must NOT repeat for either chat
     bot.check_preflight(now=now)
     bot.check_preflight(now=now)
@@ -102,7 +114,7 @@ def test_preflight_records_not_found_and_empty_msgs_ignored():
     api = FakeAPI()
     vv = SeqProvider("vkusvill", "ВкусВилл", {})
     ln = SeqProvider("lenta", "Лента", {})
-    llm = FakeLLM([])
+    llm = FakeLLM([json.dumps(["несуществующийтовар"])])
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api, llm=llm)
     bot.profile(1)["schedule"] = {"days": ["wed"], "time": "14:30"}
     bot.state.save_message(1, 1, "u", "")
@@ -112,11 +124,11 @@ def test_preflight_records_not_found_and_empty_msgs_ignored():
     now = datetime(2026, 12, 30, 10, 0)
     bot.check_preflight(now=now)
     assert bot.state.has_preflight(1, "2026-12-30")
-    assert llm.calls == []
+    assert len(llm.calls) == 1
     # calling again does not re-run
     bot._last_preflight.clear()
     bot.check_preflight(now=now)
-    assert llm.calls == []
+    assert len(llm.calls) == 1
 
 
 def test_schedule_two_chats_independent_dedup():

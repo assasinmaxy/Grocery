@@ -211,18 +211,18 @@ def test_question_cards_yes_no_alt_buttons():
     assert "Вы просили: «Экзотика»" in text
     assert "Совершенно другой товар А" in text
     btns = rm["inline_keyboard"][0]
-    assert [b["text"] for b in btns] == ["Да", "Нет", "Замена"]
+    assert [b["text"] for b in btns] == ["Да", "Убрать", "Замена"]
 
     # Click "Замена" -> switches to товар Б
     alt_cb = btns[2]["callback_data"]
     bot.handle_callback({"id": "c1", "data": alt_cb, "message": {"chat": {"id": 1}, "message_id": 50}})
     assert "Замена: Совершенно другой товар Б" in api.edited[-1][2]
 
-    # Click "Нет" -> adds to forbidden manifest
+    # Click "Убрать" -> removes from cart, does NOT add to forbidden manifest
     no_cb = api.edited[-1][3]["inline_keyboard"][0][1]["callback_data"]
     bot.handle_callback({"id": "c2", "data": no_cb, "message": {"chat": {"id": 1}, "message_id": 50}})
-    assert "стоп-лист" in api.edited[-1][2]
-    assert any(m["item"] == "Совершенно другой товар Б" and m["level"] == "forbidden" for m in bot.profile(1)["manifest"])
+    assert "Убрано из корзины" in api.edited[-1][2]
+    assert not any(m["item"] == "Совершенно другой товар Б" and m["level"] == "forbidden" for m in bot.profile(1)["manifest"])
 
     # Another question: click "Да" -> adds to normal manifest
     bot.state.save_message(1, 2, "u", "Экзотика")
