@@ -4,6 +4,7 @@ import os, sys, json, time, traceback
 from datetime import datetime
 from typing import Dict, List, Optional
 
+from .audit_log import AuditLogger
 from .telegram_api import TelegramAPI
 from .profile import new_profile, to_yaml, from_yaml
 from .parsing import parse_messages, dedupe_wishes
@@ -56,6 +57,7 @@ class GroceryBot:
                  llm: Optional[LLMClient] = None):
         self.api = api or TelegramAPI(token or "")
         self.state = State(db_path)
+        self.audit = AuditLogger()
         self.profiles: Dict[int, dict] = {}
         self.providers = providers or {"vkusvill": VkusVillProvider(), "lenta": LentaProvider()}
         self.llm: Optional[LLMClient] = llm if llm is not None else (LLMClient() if os.environ.get("LLM_API_KEY") else None)
@@ -68,6 +70,7 @@ class GroceryBot:
         self._me = None
         self.pending: Dict[int, dict] = {}
         self.pending_questions: Dict[int, Dict[str, dict]] = {}
+        self.pending_finalize: Dict[int, dict] = {}
         self.last_cart: Dict[int, dict] = {}
         self.setup_state: Dict[int, dict] = {}
         self._last_sched: Dict[int, str] = {}
@@ -1355,6 +1358,7 @@ class GroceryBot:
             wishes = [w for w in det_wishes if not w.unclear]
         if not wishes:
             return
+        self.audit.log("run_start", {"trigger": trigger, "wishes": [w.text or w.name for w in wishes], "stores": p["stores"]}, chat_id=chat_id)
         # expand search queries with LLM (1 batch call, fresh context)
         if self.llm and wishes and hasattr(self.llm, "expand_queries"):
             self._update_progress(chat_id, progress_mid, "Сборка корзины: уточнение поисковых запросов...")
@@ -1362,10 +1366,12 @@ class GroceryBot:
                 self.llm_calls += 1
                 raw_names = [w.text or w.name for w in wishes]
                 expanded = self.llm.expand_queries(raw_names)
+                self.audit.log("llm_expand", {"input": raw_names, "output": expanded}, chat_id=chat_id)
                 for w, q in zip(wishes, expanded):
                     if q and isinstance(q, str) and q.strip():
                         w.search_query = q.strip()
-            except Exception:
+            except Exception as e:
+                self.audit.log("llm_expand_error", {"error": str(e)}, chat_id=chat_id)
                 traceback.print_exc()
 
         stores = p["stores"]
@@ -1453,9 +1459,11 @@ class GroceryBot:
                         ok = True
                         break
                     if review.get("ok"):
+                        self.audit.log("llm_review", {"store": sid, "iter": it_num, "ok": True, "cart": cart_view}, chat_id=chat_id)
                         ok = True
                         break
                     repls = review.get("replacements") or []
+                    self.audit.log("llm_review", {"store": sid, "iter": it_num, "ok": False, "replacements": repls, "cart": cart_view}, chat_id=chat_id)
                     if not repls:
                         ok = True
                         break
@@ -1474,6 +1482,7 @@ class GroceryBot:
                         except Exception:
                             cands = []
                         if not cands:
+                            self.audit.log("replace_miss", {"store": sid, "iter": it_num, "index": idx, "old": cur_it.get("name"), "query": new_q, "reason": r.get("reason")}, chat_id=chat_id)
                             continue
                         if w_match is not None:
                             old_name = w_match.name
@@ -1488,6 +1497,13 @@ class GroceryBot:
                         if best["id"] != cur_it["id"]:
                             price = best.get("price") or 0
                             q_amt = compute_order_qty(w_match, best) if w_match else cur_it["q"]
+                            self.audit.log("replace_applied", {
+                                "store": sid, "iter": it_num, "index": idx,
+                                "wish": cur_it.get("wish_text") or cur_it.get("wish_name"),
+                                "old_name": cur_it.get("name"), "old_price": cur_it.get("price"),
+                                "query": new_q, "reason": r.get("reason"),
+                                "new_name": best.get("name"), "new_price": price, "new_tier": best_tier,
+                            }, chat_id=chat_id)
                             picks[sid][idx - 1] = {
                                 **cur_it,
                                 "id": best["id"],
@@ -1568,12 +1584,58 @@ class GroceryBot:
             else:
                 mode = "B"
                 plan_stores = list(totals.keys())
-        self._update_progress(chat_id, progress_mid, "Сборка корзины: формирование ссылок...")
-        # clarification questions by level (max 2 per product, may be 0)
         q_warnings = self.build_questions(chat_id, wishes, picks)
         q_items = self.build_question_items(chat_id, wishes, picks, alternatives_by_key)
         warnings = list(llm_warnings) + q_warnings
-        # create wallets/carts via providers
+        self._update_progress(chat_id, progress_mid, "Сборка корзины: формирование ссылок...")
+        self.pending_finalize[chat_id] = {
+            "picks": picks,
+            "wishes": wishes,
+            "warnings": warnings,
+            "llm_warnings": list(llm_warnings),
+            "trigger": trigger,
+            "pending_qids": set(),
+        }
+        # Only defer cart link creation when the LLM review explicitly left unresolved items
+        # (so routine/stub searches never block the user from receiving their cart links).
+        blocking_q_items = [q for q in q_items if q.get("key") in llm_unresolved_keys]
+        if blocking_q_items:
+            qids = self._send_question_cards(chat_id, blocking_q_items)
+            self.pending_finalize[chat_id]["pending_qids"] = set(qids)
+            return
+        if q_items:
+            self._send_question_cards(chat_id, q_items)
+        self._finalize_purchase(chat_id)
+
+    def _finalize_purchase(self, chat_id: int):
+        """Compute mode/balancing and create real cart share links from current picks."""
+        ctx = self.pending_finalize.pop(chat_id, None)
+        if not ctx:
+            return
+        p = self.profile(chat_id)
+        picks: Dict[str, List[dict]] = {sid: list(items) for sid, items in (ctx.get("picks") or {}).items() if items}
+        wishes = ctx.get("wishes") or []
+        warnings = list(ctx.get("warnings") or [])
+        trigger = ctx.get("trigger") or "command"
+        totals = {sid: sum((it.get("price") or 0) * (it.get("q") or 1) for it in items) for sid, items in picks.items() if items}
+        if not totals:
+            self.send(chat_id, "После правок корзина пуста.")
+            self.last_cart[chat_id] = {"items": [], "wishes": [w.to_dict() if hasattr(w, "to_dict") else dict(w.__dict__) for w in wishes]}
+            return
+        S = min(totals.values())
+        if S <= p["switch_threshold"]:
+            chosen, _balanced = threshold_choice(totals, p.get("balance_diff_threshold", 300), default_store="vkusvill")
+            mode = "A"
+            plan_stores = [chosen] if chosen in totals else list(totals)[:1]
+        else:
+            vals = sorted(totals.values())
+            diff = vals[-1] - vals[0] if len(vals) > 1 else 0
+            if diff <= p.get("balance_diff_threshold", 300):
+                mode = "B"
+                plan_stores = ["vkusvill"] if "vkusvill" in totals else list(totals)[:1]
+            else:
+                mode = "B"
+                plan_stores = list(totals.keys())
         links = []
         if mode == "A":
             sid = plan_stores[0]
@@ -1619,7 +1681,11 @@ class GroceryBot:
                                 links.append((sid, cart["url"], sums.get(sid, 0)))
                         except Exception as e:
                             warnings.append(f"{self.providers[sid].name}: ошибка корзины ({e})")
-        self._send_question_cards(chat_id, q_items)
+        self.audit.log("run_finalized", {
+            "mode": mode, "total": S, "links": [{"store": s, "url": u, "sum": t} for s, u, t in links],
+            "warnings": warnings,
+            "picks": {s: [{"name": it.get("name"), "q": it.get("q"), "price": it.get("price")} for it in its] for s, its in picks.items()},
+        }, chat_id=chat_id)
         self.send_run(chat_id, links, warnings, mode, S, trigger)
         self.update_manifest(chat_id, wishes)
         self.last_cart[chat_id] = {"items": [{"name": it.get("name"), "key": it.get("key"), "id": it.get("id"),
@@ -1670,20 +1736,33 @@ class GroceryBot:
             })
         return items_out
 
-    def _send_question_cards(self, chat_id: int, q_items: List[dict]):
-        """Send one message per clarification question with Да / Нет / Замена buttons."""
+    def _send_question_cards(self, chat_id: int, q_items: List[dict]) -> List[str]:
+        """Send one message per clarification question with Да / Убрать / Замена buttons."""
+        qids: List[str] = []
         if not q_items:
-            return
+            return qids
         store = self.pending_questions.setdefault(chat_id, {})
         for idx, q in enumerate(q_items):
             qid = f"{int(time.time()) % 100000}_{idx}"
             store[qid] = dict(q)
+            qids.append(qid)
             kb = {"inline_keyboard": [[
                 {"text": "Да", "callback_data": f"q:{qid}:yes"},
                 {"text": "Убрать", "callback_data": f"q:{qid}:no"},
                 {"text": "Замена", "callback_data": f"q:{qid}:alt"},
             ]]}
             self.send(chat_id, q["text"], reply_markup=kb)
+        return qids
+
+    def _maybe_finalize_after_question(self, chat_id: int, qid: str):
+        ctx = self.pending_finalize.get(chat_id)
+        if not ctx:
+            return
+        pq = ctx.get("pending_qids")
+        if isinstance(pq, set):
+            pq.discard(qid)
+            if not pq:
+                self._finalize_purchase(chat_id)
 
     def _handle_question_action(self, chat_id: int, message_id: int, qid: str, action: str):
         store = self.pending_questions.get(chat_id) or {}
@@ -1691,41 +1770,65 @@ class GroceryBot:
         if not q:
             self._delete_message(chat_id, message_id)
             return
+        ctx = self.pending_finalize.get(chat_id)
         if action == "yes":
             self.set_manifest_item(chat_id, q["chosen_name"], "normal")
+            self.audit.log("question_yes", {"wish": q.get("wish_name"), "chosen": q.get("chosen_name"), "store": q.get("store")}, chat_id=chat_id)
             self.api.call_json("editMessageText", {
                 "chat_id": chat_id,
                 "message_id": message_id,
                 "text": f"Подтверждено: «{q['wish_name']}» → {q['chosen_name']}",
             })
             store.pop(qid, None)
+            self._maybe_finalize_after_question(chat_id, qid)
         elif action == "no":
-            # Just remove this item from the cart — do NOT add it to the stop-list!
+            # Remove this item from ALL store carts — do NOT add it to the stop-list!
+            wkey = q.get("key")
+            if ctx and isinstance(ctx.get("picks"), dict):
+                for sid in list(ctx["picks"].keys()):
+                    ctx["picks"][sid] = [it for it in ctx["picks"][sid] if it.get("key") != wkey]
             lc = self.last_cart.get(chat_id)
             if lc and isinstance(lc.get("items"), list):
-                lc["items"] = [
-                    it for it in lc["items"]
-                    if not (it.get("key") == q.get("key") and it.get("id") == q.get("chosen_id"))
-                ]
+                lc["items"] = [it for it in lc["items"] if it.get("key") != wkey]
+            self.audit.log("question_remove", {"wish": q.get("wish_name"), "removed": q.get("chosen_name"), "key": wkey}, chat_id=chat_id)
             self.api.call_json("editMessageText", {
                 "chat_id": chat_id,
                 "message_id": message_id,
                 "text": f"Убрано из корзины: {q['chosen_name']}",
             })
             store.pop(qid, None)
+            self._maybe_finalize_after_question(chat_id, qid)
         elif action == "alt":
             alts = q.get("alternatives") or []
             if not alts:
+                self.audit.log("question_alt_empty", {"wish": q.get("wish_name")}, chat_id=chat_id)
                 self.api.call_json("editMessageText", {
                     "chat_id": chat_id,
                     "message_id": message_id,
                     "text": f"Других вариантов для «{q['wish_name']}» не нашлось.",
                 })
                 store.pop(qid, None)
+                self._maybe_finalize_after_question(chat_id, qid)
                 return
             nxt = alts.pop(0)
+            old_name = q.get("chosen_name")
             q["chosen_name"] = nxt["name"]
             q["chosen_id"] = nxt["id"]
+            # Apply the replacement directly into pending_finalize picks for that store!
+            target_store = nxt.get("store") or q.get("store")
+            wkey = q.get("key")
+            if ctx and isinstance(ctx.get("picks"), dict) and target_store in ctx["picks"]:
+                for idx_i, it in enumerate(ctx["picks"][target_store]):
+                    if it.get("key") == wkey:
+                        ctx["picks"][target_store][idx_i] = {
+                            **it,
+                            "id": nxt["id"],
+                            "name": nxt["name"],
+                            "price": nxt.get("price", it.get("price", 0)),
+                            "url": nxt.get("url", it.get("url")),
+                        }
+                        break
+            self.audit.log("question_alt", {"wish": q.get("wish_name"), "old": old_name, "new": nxt["name"], "store": target_store}, chat_id=chat_id)
             q["text"] = (
                 f"Вы просили: «{q['wish_name']}»\n"
                 f"Замена: {nxt['name']} ({nxt.get('price', 0):.0f} ₽). Подходит?"

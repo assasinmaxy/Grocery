@@ -151,17 +151,77 @@ def test_llm_review_fails_after_5_iterations_triggers_remove_button_not_stoplist
     bot.state.save_message(1, 1, "u", "печенье")
     bot.run_purchase(1, trigger="command")
 
+    # Cart link is NOT sent yet while the user hasn't answered the blocking question card!
+    assert not any("₽ —" in t for _, t, _ in api.sent)
     q_cards = [(t, rm) for _, t, rm in api.sent if rm and "inline_keyboard" in rm]
     assert len(q_cards) == 1
     btns = q_cards[0][1]["inline_keyboard"][0]
     assert [b["text"] for b in btns] == ["Да", "Убрать", "Замена"]
 
-    # Press "Убрать" -> removes item from last_cart, does NOT add to manifest forbidden list
+    # Press "Убрать" -> removes item from pending cart, does NOT add to manifest forbidden list,
+    # and finalizes (cart is now empty!)
     rm_cb = btns[1]["callback_data"]
     bot.handle_callback({"id": "c1", "data": rm_cb, "message": {"chat": {"id": 1}, "message_id": 60}})
     assert "Убрано из корзины" in api.edited[-1][2]
     assert bot.last_cart[1]["items"] == []
+    assert any("корзина пуста" in t for _, t, _ in api.sent)
     assert not any(m.get("level") == "forbidden" for m in bot.profile(1)["manifest"])
+
+
+def test_blocking_question_alt_and_yes_actually_updates_cart_links():
+    api = FakeTelegramAPI()
+    created_items = []
+
+    class TrackingProv(FakeProv):
+        def create_cart(self, items):
+            created_items.extend(items)
+            return {"url": f"https://{self.id}.example/cart"}
+
+    ln = TrackingProv("lenta", "Лента", {
+        "печенье": [
+            _c("bad1", "Сок с печеньем, 200мл", 60),
+            _c("good1", "Печенье сдобное, 250г", 120),
+        ],
+    })
+    llm = FakeLLM(
+        expanded=["печенье"],
+        reviews=[{"ok": False, "replacements": [{"index": 1, "query": "печенье", "reason": "не то"}]}] * 6,
+    )
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": ln}, api=api, llm=llm)
+    bot.profile(1)["stores"] = ["lenta"]
+    bot.state.save_message(1, 1, "u", "печенье")
+    bot.run_purchase(1, trigger="command")
+
+    # Still no cart created while question is open
+    assert created_items == []
+    q_card = [(t, rm) for _, t, rm in api.sent if rm and "inline_keyboard" in rm][0]
+    alt_cb = q_card[1]["inline_keyboard"][0][2]["callback_data"]
+    bot.handle_callback({"id": "c1", "data": alt_cb, "message": {"chat": {"id": 1}, "message_id": 70}})
+    assert "Замена: Печенье сдобное, 250г" in api.edited[-1][2]
+    # Now press "Да" -> cart IS created and contains the replaced item!
+    yes_cb = api.edited[-1][3]["inline_keyboard"][0][0]["callback_data"]
+    bot.handle_callback({"id": "c2", "data": yes_cb, "message": {"chat": {"id": 1}, "message_id": 70}})
+    assert len(created_items) == 1
+    assert created_items[0]["name"] == "Печенье сдобное, 250г"
+    assert any("Лента: 120 ₽" in t for _, t, _ in api.sent)
+
+
+def test_audit_logger_writes_and_prunes(tmp_path):
+    import os, time
+    from grocery.audit_log import AuditLogger
+    al = AuditLogger(log_dir=str(tmp_path), max_days=7, max_bytes=300)
+    al.log("test_event", {"q": "привет", "a": "ответ"}, chat_id=1)
+    files = list(tmp_path.glob("grocery-*.jsonl"))
+    assert len(files) == 1
+    content = files[0].read_text(encoding="utf-8")
+    assert "test_event" in content and "привет" in content
+    # Old file (>7 days) gets pruned
+    old_file = tmp_path / "grocery-2020-01-01.jsonl"
+    old_file.write_text("old\n", encoding="utf-8")
+    old_ts = time.time() - 10 * 86400
+    os.utime(old_file, (old_ts, old_ts))
+    al.prune()
+    assert not old_file.exists()
 
 
 def test_llm_client_expand_and_review_json_parsing(monkeypatch):

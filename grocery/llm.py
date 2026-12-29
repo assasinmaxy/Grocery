@@ -4,21 +4,26 @@ import json, os, re, urllib.request, urllib.error
 from typing import List, Dict, Any, Optional
 
 
+from .audit_log import AuditLogger
+
+
 class LLMError(RuntimeError):
     pass
 
 
 class LLMClient:
     def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None,
-                 model: Optional[str] = None, timeout: float = 60.0):
+                 model: Optional[str] = None, timeout: float = 60.0,
+                 audit: Optional[AuditLogger] = None):
         self.base_url = (base_url or os.environ.get("LLM_BASE_URL") or "https://api.teamorouter.com/v1").rstrip("/")
         self.api_key = api_key if api_key is not None else os.environ.get("LLM_API_KEY", "")
         self.model = model or os.environ.get("LLM_MODEL") or "deepseek-flash-1214"
         self.timeout = timeout
+        self.audit = audit or AuditLogger()
 
     # ---------- low level ----------
     def chat(self, messages: List[Dict[str, str]], temperature: float = 0.0,
-             max_tokens: int = 1200, response_format: dict | None = None) -> str:
+             max_tokens: int = 4096, response_format: dict | None = None) -> str:
         if not self.api_key:
             raise LLMError("LLM_API_KEY is not set")
         payload = {"model": self.model, "messages": messages, "temperature": temperature,
@@ -34,12 +39,29 @@ class LLMClient:
                 data = json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
             body = e.read().decode(errors="ignore")
+            if self.audit:
+                self.audit.log("llm_error", {"model": self.model, "messages": messages, "error": f"HTTP {e.code}: {body[:500]}"})
             raise LLMError(f"HTTP {e.code}: {body[:300]}") from e
         except Exception as e:
+            if self.audit:
+                self.audit.log("llm_error", {"model": self.model, "messages": messages, "error": str(e)})
             raise LLMError(str(e)) from e
         try:
-            return data["choices"][0]["message"]["content"]
+            content = data["choices"][0]["message"]["content"]
+            finish = data["choices"][0].get("finish_reason")
+            if self.audit:
+                self.audit.log("llm_call", {
+                    "model": self.model,
+                    "max_tokens": max_tokens,
+                    "finish_reason": finish,
+                    "messages": messages,
+                    "response": content,
+                    "usage": data.get("usage"),
+                })
+            return content
         except Exception:
+            if self.audit:
+                self.audit.log("llm_error", {"model": self.model, "messages": messages, "error": f"unexpected: {str(data)[:500]}"})
             raise LLMError(f"unexpected response: {str(data)[:300]}")
 
     @staticmethod
@@ -160,13 +182,16 @@ class LLMClient:
             "2. Сохраняй бренд, сорт, жирность и форму, если они указаны.\n"
             "3. Убирай количество/цену ('10 пачек', '3 кг', 'до 200 руб', 'недорогой').\n"
             "4. Не добавляй категории, которых нет в магазине, и не выдумывай бренды.\n"
+            "5. ДЛЯ ЗАМОРОЖЕННЫХ овощей/ягод пиши короткий запрос со словом 'замороженный' или "
+            "'быстрозамороженный' (напр. 'лук репчатый быстрозамороженный'), НЕ заменяй их на "
+            "сушёные специи или лепёшки.\n"
             "Верни СТРОГО JSON-массив строк той же длины и в том же порядке, что и входной список. "
             "Никаких пояснений вне JSON."
         )
         raw = self.chat([
             {"role": "system", "content": sys},
             {"role": "user", "content": json.dumps({"wishes": wishes}, ensure_ascii=False)},
-        ], max_tokens=2000)
+        ], max_tokens=4096)
         data = self._json(raw)
         if isinstance(data, dict):
             for k in ("queries", "items", "result", "wishes"):
@@ -204,7 +229,8 @@ class LLMClient:
             "так, чтобы найти перечный/табаско/жгучий/хабанеро соус;\n"
             "- при повторной проверке НИКОГДА не повторяй один и тот же query, если он уже не дал "
             "другого товара — используй синоним (напр. 'табаско красный' вместо 'соус острый чили', "
-            "'виноград без косточек' вместо 'виноград кишмиш').\n"
+            "'виноград без косточек' вместо 'виноград кишмиш', 'лук репчатый быстрозамороженный' вместо 'лук замороженный').\n"
+            "- НЕ предлагай сушёный лук/специи/вареники/лепёшки вместо замороженного лука.\n"
             "Что НЕ считать ошибкой:\n"
             "- обычное отличие веса/фасовки/жирности (если пользователь не указал конкретную);\n"
             "- синонимичные названия одного продукта (напр. 'голень куриная' для 'куриные ножки на косточке', "
@@ -219,7 +245,7 @@ class LLMClient:
         raw = self.chat([
             {"role": "system", "content": sys},
             {"role": "user", "content": json.dumps({"wishes": wishes, "cart": cart}, ensure_ascii=False)},
-        ])
+        ], max_tokens=4096)
         d = self._json(raw)
         if not isinstance(d, dict):
             raise LLMError("review_cart: expected object")
