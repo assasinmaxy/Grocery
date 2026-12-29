@@ -38,7 +38,7 @@ def test_menu_no_emojis_and_no_slash_prompts_anywhere():
 def test_every_submenu_has_back_button():
     bot, api, _, _ = _bot()
     settings_submenus = ("stores", "priority", "budget", "threshold", "diff", "balance",
-                         "triggers", "questions", "manifest", "address")
+                         "triggers", "questions", "address", "accounts")
     for action in settings_submenus:
         bot.handle_callback({"id": "c", "data": f"menu:{action}", "message": {"chat": {"id": 1}, "message_id": 10}})
         kb = api.edited[-1][2]
@@ -46,7 +46,7 @@ def test_every_submenu_has_back_button():
         assert backs, f"{action} submenu has no Back button"
         bot.handle_callback({"id": "c2", "data": backs[0]["callback_data"], "message": {"chat": {"id": 1}, "message_id": 10}})
         assert "Настройки чата" in api.edited[-1][1]
-    for action in ("accounts", "settings", "help"):
+    for action in ("manifest", "settings", "help"):
         bot.handle_callback({"id": "c", "data": f"menu:{action}", "message": {"chat": {"id": 1}, "message_id": 10}})
         kb = api.edited[-1][2]
         backs = [b for row in kb["inline_keyboard"] for b in row if b["text"] == "Назад"]
@@ -183,8 +183,11 @@ def test_diff_setting_and_all_buttons_present():
     labels = [b["text"] for row in kb["inline_keyboard"] for b in row]
     for expected in ("Магазины", "Приоритет магазинов", "Бюджет", "Порог разделения корзин",
                      "Разница для разделения", "Минимум корзины при разделении",
-                     "Расписание", "Уровень вопросов", "Манифест предпочтений", "Адрес доставки", "Назад"):
+                     "Расписание", "Уровень вопросов", "Адрес доставки", "Аккаунты магазинов", "Назад"):
         assert expected in labels, expected
+    main_labels = [b["text"] for row in bot.menu_keyboard(1)["inline_keyboard"] for b in row]
+    assert "Манифест предпочтений" in main_labels
+    assert "Аккаунты магазинов" not in main_labels
     # one button per row so text is never truncated on mobile
     for row in kb["inline_keyboard"]:
         assert len(row) == 1, row

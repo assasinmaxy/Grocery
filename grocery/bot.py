@@ -314,8 +314,8 @@ class GroceryBot:
     def menu_keyboard(self, chat_id: int):
         rows = [
             [{"text": "Собрать сейчас", "callback_data": "menu:collect"}],
+            [{"text": "Манифест предпочтений", "callback_data": "menu:manifest"}],
             [{"text": "Настройки", "callback_data": "menu:settings"}],
-            [{"text": "Аккаунты магазинов", "callback_data": "menu:accounts"}],
             [{"text": "Очистить список продуктов", "callback_data": "menu:reset"}],
             [{"text": "Справка", "callback_data": "menu:help"}],
         ]
@@ -340,6 +340,7 @@ class GroceryBot:
             "Сбор продуктов:\n"
             "- Пишите продукты в чат по одному в сообщении (например: говядина).\n"
             "- Кнопка «Собрать сейчас» (или слово Собирай) сразу собирает корзины и присылает ссылки.\n"
+            "- «Манифест предпочтений» — просмотр, добавление и удаление приоритетных и запрещённых продуктов.\n"
             "- «Очистить список продуктов» удаляет только накопленные пожелания; настройки и аккаунты сохраняются.\n\n"
             "Раздел «Настройки»:\n"
             "- Магазины — включить или выключить ВкусВилл и Ленту.\n"
@@ -350,11 +351,8 @@ class GroceryBot:
             "- Минимум корзины при разделении — нижняя граница суммы для каждого магазина.\n"
             "- Расписание — дни и время автоматической сборки.\n"
             "- Уровень вопросов — сколько уточнений задавать (все, важные, критичные).\n"
-            "- Манифест предпочтений — просмотр, добавление и удаление приоритетных и запрещённых продуктов.\n"
-            "- Адрес доставки — ввод адреса и выбор ближайшего магазина Ленты (из 5 вариантов).\n\n"
-            "Раздел «Аккаунты магазинов»:\n"
-            "- ВкусВилл — ввод ключей, вход через браузер и отключение.\n"
-            "- Лента работает анонимно и вход не требует."
+            "- Адрес доставки — ввод адреса и выбор ближайшего магазина Ленты (из 5 вариантов).\n"
+            "- Аккаунты магазинов — подключение ВкусВилла (ключи и вход через браузер); Лента работает анонимно."
         )
 
     def show_help(self, chat_id: int, edit_message_id: int | None = None):
@@ -395,8 +393,8 @@ class GroceryBot:
             [{"text": "Минимум корзины при разделении", "callback_data": "menu:balance"}],
             [{"text": "Расписание", "callback_data": "menu:triggers"}],
             [{"text": "Уровень вопросов", "callback_data": "menu:questions"}],
-            [{"text": "Манифест предпочтений", "callback_data": "menu:manifest"}],
             [{"text": "Адрес доставки", "callback_data": "menu:address"}],
+            [{"text": "Аккаунты магазинов", "callback_data": "menu:accounts"}],
             self._back_row("menu:main"),
         ]
         return {"inline_keyboard": rows}
@@ -552,7 +550,7 @@ class GroceryBot:
             [{"text": "Добавить в Нельзя", "callback_data": "ask:manifest_forbid"}],
             [{"text": "Удалить поштучно", "callback_data": "man:edit"}],
             [{"text": "Очистить манифест", "callback_data": "man:reset"}],
-            self._back_row("menu:settings"),
+            self._back_row("menu:main"),
         ]
         return self._render(chat_id, self.manifest_text(chat_id), {"inline_keyboard": rows}, edit_message_id)
 
@@ -981,9 +979,10 @@ class GroceryBot:
         else:
             rows.append([{"text": "Войти в ВкусВилл", "callback_data": "acc:vk_login"}])
             rows.append([{"text": "Заменить ключи", "callback_data": "acc:vk_keys"}])
-        rows.append([{"text": "Как подключить", "callback_data": "acc:vk_help"}])
+        rows.append([{"text": "Как подключить", "callback_data": "acc:vk_help"},
+                     ])
         rows.append([{"text": "Обновить", "callback_data": "acc:refresh"}])
-        rows.append(self._back_row())
+        rows.append(self._back_row("menu:settings"))
         return {"inline_keyboard": rows}
 
     def accounts_status_text(self, chat_id: int) -> str:
