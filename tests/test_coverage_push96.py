@@ -16,6 +16,7 @@ from grocery.oauth import OAuthConfig, OAuthManager
 from grocery.parsing import parse_wish, split_message_products
 from grocery.ranking import score_candidate
 from grocery.state import State
+from grocery.store_provider import StoreProvider, clean_product_name
 from grocery.stores.lenta import LentaProvider, format_hub_label, geocode_address
 from grocery.stores.vkusvill import VkusVillProvider, _extract_availability
 from grocery.telegram_api import TelegramAPI
@@ -34,6 +35,21 @@ class _Resp:
 
     def __exit__(self, *a):
         return False
+
+
+def test_clean_product_name_decodes_html_entities():
+    assert clean_product_name('Сыр "Моцарелла перлини", 120&nbsp;г') == 'Сыр "Моцарелла перлини", 120 г'
+    assert clean_product_name("Хлеб &amp; соль\xa0  250г") == "Хлеб & соль 250г"
+    assert clean_product_name(None) == ""
+
+    vv = VkusVillProvider()
+    vv.client.call_tool = lambda tool, args: {"data": {"items": [{"id": 1, "name": "Яйцо С1, 20&nbsp;шт", "price": {"current": 268}}]}}
+    items = vv.search("яйцо")
+    assert items[0]["name"] == "Яйцо С1, 20 шт"
+
+    ln = LentaProvider()
+    ln.client.call_tool = lambda tool, args: {"data": {"items": [{"id": 2, "name": "Молоко&nbsp;3,2%", "price": 99}]}}
+    assert ln.search("молоко")[0]["name"] == "Молоко 3,2%"
 
 
 # ---------- stores/lenta.py ----------

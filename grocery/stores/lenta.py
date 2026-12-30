@@ -1,7 +1,7 @@
 from __future__ import annotations
 import json, math, time, urllib.parse, urllib.request
 from typing import List, Dict, Any, Optional, Tuple
-from ..store_provider import StoreProvider
+from ..store_provider import StoreProvider, clean_product_name
 from ..mcp_client import MCPClient
 
 FORMAT_LABELS = {
@@ -224,7 +224,7 @@ class LentaProvider(StoreProvider):
         for it in items:
             out.append({
                 "id": it.get("id"),
-                "name": it.get("name"),
+                "name": clean_product_name(it.get("name")),
                 "price": it.get("price"),
                 "package": it.get("package"),
                 "rating": {"average": it.get("rating"), "count": it.get("ratingCount")},

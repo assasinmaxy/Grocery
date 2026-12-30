@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import List, Dict, Any, Optional
-from ..store_provider import StoreProvider
+from ..store_provider import StoreProvider, clean_product_name
 from ..mcp_client import MCPClient
 
 def _extract_availability(it: Dict[str, Any]) -> Optional[bool]:
@@ -58,7 +58,7 @@ class VkusVillProvider(StoreProvider):
         for it in items:
             out.append({
                 "id": it.get("id"),
-                "name": it.get("name"),
+                "name": clean_product_name(it.get("name")),
                 "price": (it.get("price") or {}).get("current"),
                 "unit": it.get("unit"),
                 "weight": it.get("weight"),

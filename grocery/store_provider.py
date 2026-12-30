@@ -1,7 +1,19 @@
 """StoreProvider interface."""
 from __future__ import annotations
+import html as _html
+import re as _re
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional
+
+_WS_RE = _re.compile(r"\s+")
+
+def clean_product_name(name: Any) -> str:
+    """Normalize store product names: decode HTML entities (&nbsp; &amp; ...) and collapse spaces."""
+    if name is None:
+        return ""
+    s = _html.unescape(str(name))
+    s = s.replace("\xa0", " ")
+    return _WS_RE.sub(" ", s).strip()
 
 class StoreProvider(ABC):
     id: str = ""
