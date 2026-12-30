@@ -1565,6 +1565,25 @@ class GroceryBot:
             alive.append(m)
         return alive
 
+    @staticmethod
+    def _looks_like_address(text: str, address: str = "") -> bool:
+        """Heuristic: a chat message is a delivery address, not a product wish."""
+        low = (text or "").strip().lower()
+        if not low:
+            return False
+        addr = (address or "").strip().lower()
+        if addr and (low == addr or low in addr or addr in low):
+            return True
+        words = low.split()
+        addr_words = ("проезд", "улица", "ул.", "переулок", "шоссе", "проспект", "пр-т", "бульвар",
+                      "набережная", "дом", "д.", "корпус", "корп.", "к.", "кв.", "строение", "стр.")
+        if any(w in low for w in addr_words) and any(ch.isdigit() for ch in low):
+            return True
+        # "Москва Ильменский проезд 14к3" — city + 3+ tokens with digits
+        if len(words) >= 3 and any(ch.isdigit() for ch in low) and low.split()[0] in ("москва", "санкт-петербург"):
+            return True
+        return False
+
     def run_purchase(self, chat_id: int, trigger: str = "command"):
         self._apply_chat_token(chat_id)
         self.llm_calls = 0
@@ -1604,6 +1623,12 @@ class GroceryBot:
                 wishes = [w for w in det_wishes if not w.unclear]
         else:
             wishes = [w for w in det_wishes if not w.unclear]
+        if wishes and p.get("address"):
+            data_w = [w for w in wishes if not self._looks_like_address(w.text or w.name, p.get("address") or "")]
+            if len(data_w) != len(wishes):
+                skipped = [w.text or w.name for w in wishes if w not in data_w]
+                self.audit.log("wish_address_skipped", {"skipped": skipped}, chat_id=chat_id)
+                wishes = data_w
         if not wishes:
             return
         self.audit.log("run_start", {"trigger": trigger, "wishes": [w.text or w.name for w in wishes], "stores": p["stores"]}, chat_id=chat_id)
@@ -2490,7 +2515,8 @@ class GroceryBot:
             if interactive:
                 self.send(chat_id, "Список продуктов пуст.")
             return None
-        wishes = [w for w in parse_messages(msgs) if not w.unclear]
+        wishes = [w for w in parse_messages(msgs) if not w.unclear
+                  and not self._looks_like_address(w.text or w.name, p.get("address") or "")]
         prov = self.providers.get("vkusvill")
         if not prov or not wishes:
             if run_date:

@@ -1281,3 +1281,23 @@ def test_profile_document_caption_warns_not_to_delete():
     bot = GroceryBot(token="x", db_path=":memory:", api=api)
     bot.save_profile(1, bot.profile(1))
     assert "Не удалять" in (captured.get("caption") or "")
+
+
+def test_address_like_wish_is_skipped_in_run():
+    from grocery.bot import GroceryBot
+    from grocery.parsing import parse_messages
+
+    api = _ProbeAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    p = bot.profile(1)
+    p["address"] = "Москва Ильменский проезд 14 корпус 3"
+    p["stores"] = ["lenta"]
+    assert bot._looks_like_address("Москва Ильменский проезд 14к3", p["address"]) is True
+    assert bot._looks_like_address("Сыр пармезан", p["address"]) is False
+    assert bot._looks_like_address("Картофель 3 кг", p["address"]) is False
+    # rebuild-style buffer keeps the synthetic address wish -> it must be filtered out
+    bot.state.save_message(1, 900012, "u", "Москва Ильменский проезд 14к3")
+    bot.state.save_message(1, 900013, "u", "Сыр пармезан")
+    wishes = [w for w in parse_messages(bot.state.get_messages(1)) if not w.unclear]
+    kept = [w for w in wishes if not bot._looks_like_address(w.text or w.name, p["address"])]
+    assert [w.name for w in kept] == ["Сыр пармезан"]
