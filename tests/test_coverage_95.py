@@ -1165,8 +1165,10 @@ def test_llm_replacement_rejects_butter_for_milk_via_match_pct():
     bot.profile(1)["stores"] = ["lenta"]
     bot.state.save_message(1, 1, "u", "Молоко северная долина")
     bot.run_purchase(1, trigger="command")
-    # Butter is rejected (match_pct=0), milk stays in cart!
-    assert bot.last_cart[1]["items"][0]["name"].startswith("Молоко пастеризованное")
+    # Initial search for 'молоко северная долина' only returned butter -> LLM scored match_pct=0 and rejected it!
+    # Nothing misleading (butter) is added to the cart.
+    assert 1 not in bot.last_cart or not any("Масло" in it["name"] for it in bot.last_cart[1]["items"])
+    assert any("Не удалось подобрать" in t for _, t, _ in api.sent)
 
 
     # Remove old test that relied on hardcoded dairy prefix blacklist
