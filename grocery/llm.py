@@ -269,12 +269,12 @@ class LLMClient:
             ok = False
         return {"ok": ok, "replacements": clean_repls}
 
-    # ---------- 8) batch candidate selection from top-N per store ----------
-    def choose_candidates_batch(self, items: List[Dict[str, Any]]) -> Dict[str, Optional[int]]:
-        """Choose the best matching candidate index (0-based) for each wish in ONE LLM call.
+    # ---------- 8) batch candidate selection from top-N per store with match_pct ----------
+    def choose_candidates_batch(self, items: List[Dict[str, Any]]) -> Dict[str, Optional[Dict[str, Any]]]:
+        """Choose the best matching candidate index and confidence percentage (0..100) for each wish.
 
         Each entry in ``items``: {"key": str, "wish": str, "store": str, "candidates": [{"name", "price"}]}.
-        Returns {key: index_or_None}.
+        Returns {key: {"index": int|None, "match_pct": int, "reason": str}}.
         """
         if not items:
             return {}
@@ -282,12 +282,15 @@ class LLMClient:
             "Ты — эксперт по подбору продуктов в онлайн-магазинах (ВкусВилл, Лента).\n"
             "Для каждой позиции дан запрос пользователя (wish) и список кандидатов из магазина "
             "(candidates, индексация с 0).\n"
-            "Выбери наиболее подходящий товар по смыслу, типу продукта, бренду, состоянию "
-            "(замороженный/свежий/в рассоле/без косточек/острый).\n"
-            "Если НИ ОДИН кандидат не подходит (например, вместо замороженного лука только свежий, "
-            "вместо острого соуса только сладкий чили/кетчуп, вместо 'Бульмени' другие пельмени, "
-            "вместо указанного бренда другой бренд) — верни null.\n"
-            "Верни СТРОГО JSON-объект вида {\"<key>\": <0-based int или null>, ...}. "
+            "Оцени, какой кандидат лучше всего соответствует смыслу запроса, и укажи "
+            "процент совпадения match_pct (0..100):\n"
+            "- 90..100: именно тот товар, что просил пользователь (совпадает тип, бренд, состояние);\n"
+            "- 60..89: тот же тип товара, но мелкое отличие (фасовка/жирность/близкий бренд);\n"
+            "- 1..59: слабая замена / компромисс (невыполнено важное условие: нет бренда, не острый и т. п.);\n"
+            "- 0 (index=null): другой продукт, категорически НЕ подходит (например, масло вместо молока, "
+            "свежий лук вместо замороженного, сладкий сок вместо печенья, другие пельмени вместо 'Бульмени').\n"
+            "Верни СТРОГО JSON-объект вида:\n"
+            "{\"<key>\": {\"index\": <0-based int или null>, \"match_pct\": <0..100>, \"reason\": \"<кратко>\"}, ...}.\n"
             "Никаких пояснений вне JSON."
         )
         compact = [
@@ -305,13 +308,25 @@ class LLMClient:
         d = self._json(raw)
         if not isinstance(d, dict):
             raise LLMError("choose_candidates_batch: expected object")
-        out: Dict[str, Optional[int]] = {}
+        out: Dict[str, Optional[Dict[str, Any]]] = {}
         by_key = {it["key"]: len(it.get("candidates") or []) for it in items}
         for k, v in d.items():
             if k not in by_key:
                 continue
-            if isinstance(v, int) and 0 <= v < by_key[k]:
-                out[k] = v
+            n = by_key[k]
+            if isinstance(v, dict):
+                idx = v.get("index")
+                try:
+                    pct = max(0, min(100, int(v.get("match_pct", 0))))
+                except Exception:
+                    pct = 0
+                reason = str(v.get("reason") or "").strip()
+                if isinstance(idx, int) and 0 <= idx < n and pct > 0:
+                    out[k] = {"index": idx, "match_pct": pct, "reason": reason}
+                else:
+                    out[k] = {"index": None, "match_pct": 0, "reason": reason}
+            elif isinstance(v, int) and 0 <= v < n:
+                out[k] = {"index": v, "match_pct": 80, "reason": ""}
             else:
-                out[k] = None
+                out[k] = {"index": None, "match_pct": 0, "reason": ""}
         return out

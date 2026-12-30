@@ -1072,13 +1072,19 @@ def test_question_alt_empty_removes_item_from_store_cart():
 
 def test_llm_choose_candidates_batch_and_loop_guard(monkeypatch):
     client = LLMClient(api_key="k")
-    monkeypatch.setattr(client, "chat", lambda *a, **k: json.dumps({"k1": 1, "k2": None, "k3": 99}))
+    monkeypatch.setattr(client, "chat", lambda *a, **k: json.dumps({
+        "k1": {"index": 1, "match_pct": 92, "reason": "острый перечный"},
+        "k2": {"index": None, "match_pct": 0, "reason": "свежий вместо замороженного"},
+        "k3": {"index": 99, "match_pct": 80, "reason": "out of range"},
+    }))
     res = client.choose_candidates_batch([
         {"key": "k1", "wish": "острый соус", "store": "lenta", "candidates": [{"name": "Кетчуп", "price": 90}, {"name": "Табаско", "price": 300}]},
         {"key": "k2", "wish": "лук замороженный", "store": "lenta", "candidates": [{"name": "Лук свежий", "price": 30}]},
         {"key": "k3", "wish": "сыр", "store": "lenta", "candidates": [{"name": "Сыр", "price": 200}]},
     ])
-    assert res == {"k1": 1, "k2": None, "k3": None}
+    assert res["k1"]["index"] == 1 and res["k1"]["match_pct"] == 92
+    assert res["k2"]["index"] is None and res["k2"]["match_pct"] == 0
+    assert res["k3"]["index"] is None
 
     # Anti-loop guard in bot: repeated replacement query is skipped on second iteration
     api = _FakeAPI()
@@ -1105,7 +1111,7 @@ def test_llm_choose_candidates_batch_and_loop_guard(monkeypatch):
             return wishes
 
         def choose_candidates_batch(self, items):
-            return {items[0]["key"]: 0}
+            return {items[0]["key"]: {"index": 0, "match_pct": 80, "reason": "ok"}}
 
         def review_cart(self, wishes, cart):
             self.reviews += 1
@@ -1122,15 +1128,49 @@ def test_llm_choose_candidates_batch_and_loop_guard(monkeypatch):
     assert prov.queries.count("соус табаско") <= 2
 
 
-def test_milk_severnaya_dolina_never_picks_butter():
-    w = parse_wish("Молоко 10 пачек северная долина")
-    cands = [
-        {"id": "butter", "name": "Масло сливочное СЕВЕРНОЕ МОЛОКО Из Вологды Традиционное 82,5%, 180г", "price": 199.99, "rating": {"average": 4.9, "count": 999}},
-        {"id": "milk", "name": "Молоко пастеризованное ДОМИК В ДЕРЕВНЕ 3,2%, 955г", "price": 129.99, "rating": {"average": 4.8, "count": 500}},
-    ]
-    ordered, tier = rank_candidates(w, cands)
-    assert ordered[0]["id"] == "milk"
-    assert tier <= 2
+def test_llm_replacement_rejects_butter_for_milk_via_match_pct():
+    api = _FakeAPI()
+
+    class _P:
+        id = "lenta"
+        name = "Лента"
+
+        def search(self, query, page=1, limit=10):
+            if page > 1:
+                return []
+            if "северная долина" in query.lower():
+                return [{"id": "butter", "name": "Масло сливочное СЕВЕРНОЕ МОЛОКО 82,5%, 180г", "price": 199.99, "rating": {"average": 4.9, "count": 500}}]
+            return [{"id": "milk", "name": "Молоко пастеризованное ДОМИК В ДЕРЕВНЕ 3,2%, 955г", "price": 129.99, "rating": {"average": 4.8, "count": 500}}]
+
+        def create_cart(self, items):
+            return {"url": "https://lenta/1"}
+
+    class _MilkLLM:
+        def expand_queries(self, wishes):
+            return ["молоко"]
+
+        def choose_candidates_batch(self, items):
+            cand_name = items[0]["candidates"][0]["name"]
+            if "Масло" in cand_name:
+                return {items[0]["key"]: {"index": None, "match_pct": 0, "reason": "масло вместо молока"}}
+            return {items[0]["key"]: {"index": 0, "match_pct": 85, "reason": "молоко, другой бренд"}}
+
+        def review_cart(self, wishes, cart):
+            if "ДОМИК" in cart[0]["name"] and not getattr(self, "_asked", False):
+                self._asked = True
+                return {"ok": False, "replacements": [{"index": 1, "query": "молоко Северная Долина", "reason": "другой бренд"}]}
+            return {"ok": True, "replacements": []}
+
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _P()}, api=api, llm=_MilkLLM())
+    bot.profile(1)["stores"] = ["lenta"]
+    bot.state.save_message(1, 1, "u", "Молоко северная долина")
+    bot.run_purchase(1, trigger="command")
+    # Butter is rejected (match_pct=0), milk stays in cart!
+    assert bot.last_cart[1]["items"][0]["name"].startswith("Молоко пастеризованное")
+
+
+    # Remove old test that relied on hardcoded dairy prefix blacklist
+    # and replace with a test for LLM match_pct scoring + low-confidence rejection.
 
 
 def test_photo_cards_send_and_edit_with_fallback():

@@ -1457,12 +1457,19 @@ class GroceryBot:
                     continue
                 w_obj, cands, best_tier = candidates_by_key[wkey]
                 chosen_idx = 0
+                match_pct = None
                 if wkey in llm_choices:
-                    if llm_choices[wkey] is None:
-                        # LLM explicitly said none of the top candidates match -> mark missing for cross-store fallback
+                    ch = llm_choices[wkey]
+                    if isinstance(ch, dict):
+                        idx_val = ch.get("index")
+                        match_pct = ch.get("match_pct")
+                    else:
+                        idx_val = ch
+                    if idx_val is None or (match_pct is not None and match_pct < 40):
+                        # LLM said none of the top candidates match (or match_pct < 40%) -> mark missing for cross-store fallback
                         miss.append(w_obj.name)
                         continue
-                    chosen_idx = int(llm_choices[wkey])
+                    chosen_idx = int(idx_val)
                 best = cands[chosen_idx]
                 price = best.get("price") or 0
                 q = compute_order_qty(w_obj, best)
@@ -1470,6 +1477,7 @@ class GroceryBot:
                     "id": best["id"], "q": q, "name": best.get("name"), "price": price,
                     "url": best.get("url"), "image": best.get("image") or "",
                     "key": wkey, "tier": best_tier, "store": sid,
+                    "match_pct": match_pct,
                     "wish_name": w_obj.name, "wish_text": w_obj.text or w_obj.name,
                 }
                 items.append(item_rec)
@@ -1503,7 +1511,8 @@ class GroceryBot:
                         "donor_item": entry["stores"][donor_sid].get("name"),
                     }, chat_id=chat_id)
 
-        # Iterative LLM post-review & replacement loop (up to 10 iterations, fresh context, loop guard)
+        # For each replacement query, use LLM match_pct scoring if available so we never
+        # blindly swap milk for butter just because the brand words overlap.
         llm_unresolved_keys: set = set()
         if self.llm and picks and hasattr(self.llm, "review_cart"):
             for sid in list(picks.keys()):
@@ -1574,6 +1583,30 @@ class GroceryBot:
                         if not ordered:
                             continue
                         best = ordered[0]
+                        repl_pct = None
+                        if hasattr(self.llm, "choose_candidates_batch"):
+                            try:
+                                self.llm_calls += 1
+                                pick_map = self.llm.choose_candidates_batch([{
+                                    "key": wkey,
+                                    "wish": cur_it.get("wish_text") or cur_it.get("wish_name"),
+                                    "store": sid,
+                                    "candidates": [{"name": c.get("name"), "price": c.get("price")} for c in ordered[:10]],
+                                }]) or {}
+                                ch = pick_map.get(wkey)
+                                if isinstance(ch, dict):
+                                    if ch.get("index") is None or ch.get("match_pct", 0) < 40:
+                                        self.audit.log("replace_rejected_low_pct", {
+                                            "store": sid, "iter": it_num, "index": idx,
+                                            "query": new_q, "match_pct": ch.get("match_pct", 0), "reason": ch.get("reason"),
+                                        }, chat_id=chat_id)
+                                        continue
+                                    best = ordered[int(ch["index"])]
+                                    repl_pct = ch.get("match_pct")
+                                elif isinstance(ch, int) and 0 <= ch < len(ordered):
+                                    best = ordered[ch]
+                            except Exception:
+                                pass
                         if best["id"] != cur_it["id"]:
                             price = best.get("price") or 0
                             q_amt = compute_order_qty(w_match, best) if w_match else cur_it["q"]
@@ -1581,7 +1614,7 @@ class GroceryBot:
                                 "store": sid, "iter": it_num, "index": idx,
                                 "wish": cur_it.get("wish_text") or cur_it.get("wish_name"),
                                 "old_name": cur_it.get("name"), "old_price": cur_it.get("price"),
-                                "query": new_q, "reason": r.get("reason"),
+                                "query": new_q, "reason": r.get("reason"), "match_pct": repl_pct,
                                 "new_name": best.get("name"), "new_price": price, "new_tier": best_tier,
                             }, chat_id=chat_id)
                             new_rec = {
@@ -1592,6 +1625,7 @@ class GroceryBot:
                                 "q": q_amt,
                                 "url": best.get("url"),
                                 "image": best.get("image") or "",
+                                "match_pct": repl_pct,
                                 "tier": best_tier,
                             }
                             picks[sid][idx - 1] = new_rec
