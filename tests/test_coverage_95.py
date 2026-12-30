@@ -952,18 +952,43 @@ def test_lenta_resolve_hubs_returns_5_super_and_2_hyper(monkeypatch):
 
     monkeypatch.setattr(lp.client, "call_tool", fake_call)
     monkeypatch.setattr("grocery.stores.lenta.time.sleep", lambda *a: None)
-    hubs = lp.resolve_hubs(55.75, 37.61, city="Москва", super_limit=5, hyper_limit=2)
-    assert len(hubs) == 7
-    s_hubs = [h for h in hubs if h["format"] == "super"]
-    h_hubs = [h for h in hubs if h["format"] == "hyper"]
-    assert len(s_hubs) == 5
-    assert len(h_hubs) == 2
-    assert s_hubs[0]["distance"] <= s_hubs[-1]["distance"]
-    assert h_hubs[0]["distance"] <= h_hubs[-1]["distance"]
-    assert s_hubs[0]["label"].startswith("Супер Лента ")
-    assert h_hubs[0]["label"].startswith("Гипер Лента ")
-    assert s_hubs[0]["store_id"] == 1100
-    assert h_hubs[0]["store_id"] == 1200
+    hubs = lp.resolve_hubs(55.75, 37.61, city="Москва")
+    # All nearest stores of any food format in one list, strictly by distance
+    assert len(hubs) == 11
+    dists = [h["distance"] for h in hubs]
+    assert dists == sorted(dists)
+    assert hubs[0]["format"] == "super" and hubs[0]["store_id"] == 1100
+    assert any(h["format"] == "hyper" for h in hubs)
+    assert any(h["format"] == "super" for h in hubs)
+    assert hubs[0]["label"].startswith("Супер Лента ")
+    hyper_first = next(h for h in hubs if h["format"] == "hyper")
+    assert hyper_first["label"].startswith("Гипер Лента ")
+    assert hyper_first["store_id"] == 1200
+
+    # Default limit is 20
+    many = [
+        {"id": str(300 + i), "type": "supermarket", "address": f"ул. N {i}",
+         "latitude": 55.75 + i * 0.001, "longitude": 37.61}
+        for i in range(30)
+    ]
+
+    def fake_many(tool, args):
+        if tool == "storefront_stores_list":
+            if args.get("query") == "supermarket":
+                if args.get("page", 1) == 1:
+                    return {"data": {"total": 30, "items": many[:10]}}
+                return {"data": {"total": 30, "items": many[10 * (args["page"] - 1): 10 * args["page"]]}}
+            return {"data": {"total": 0, "items": []}}
+        if tool == "storefront_resolve_store":
+            code = int(args["storeCode"])
+            return {"data": {"hubs": [{"storeId": code, "format": "super"}]}}
+        return {"data": {}}
+
+    monkeypatch.setattr(lp.client, "call_tool", fake_many)
+    nearest20 = lp.resolve_hubs(55.75, 37.61, city="Москва")
+    assert len(nearest20) == 20
+    assert [h["address"] for h in nearest20] == [f"ул. N {i}" for i in range(20)]
+    assert [h["distance"] for h in nearest20] == sorted(h["distance"] for h in nearest20)
 
 
 def test_lenta_resolve_hubs_fallback_to_resolve_store(monkeypatch):

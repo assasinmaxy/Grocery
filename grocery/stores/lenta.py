@@ -134,47 +134,51 @@ class LentaProvider(StoreProvider):
         except Exception:
             return None
 
-    def resolve_hubs(self, latitude: float, longitude: float, limit: int = 7,
-                     city: Optional[str] = None, super_limit: int = 5, hyper_limit: int = 2) -> List[Dict[str, Any]]:
-        """Return nearest `super_limit` (5) Супер Лента and `hyper_limit` (2) Гипер Лента hubs.
+    def resolve_hubs(self, latitude: float, longitude: float, limit: int = 20,
+                     city: Optional[str] = None, super_limit: int = 20, hyper_limit: int = 20) -> List[Dict[str, Any]]:
+        """Return the nearest Lenta stores of any food format sorted by distance.
 
-        Falls back to `storefront_resolve_store(lat, lon)` if the store list is unavailable.
+        Default: up to 20 nearest stores (supermarkets + hypermarkets) in order of
+        increasing distance. Falls back to `storefront_resolve_store(lat, lon)` if the
+        store list is unavailable.
         """
         city_name = (city or "Москва").strip() or "Москва"
         supers = self._list_stores_by_type(city_name, "supermarket", max_pages=15)
-        hypers = self._list_stores_by_type(city_name, "hypermarket", max_pages=5)
+        hypers = self._list_stores_by_type(city_name, "hypermarket", max_pages=10)
 
         if supers or hypers:
-            def _pick(rows: List[Dict[str, Any]], fmt: str, count: int) -> List[Dict[str, Any]]:
-                scored = []
+            scored = []
+            for fmt, rows in (("super", supers), ("hyper", hypers)):
                 for it in rows:
                     try:
                         d = haversine_m(float(latitude), float(longitude), float(it["latitude"]), float(it["longitude"]))
                     except Exception:
                         continue
-                    scored.append((d, it))
-                scored.sort(key=lambda t: t[0])
-                picked = []
-                for d, it in scored[:count]:
-                    code = str(it.get("id") or "")
-                    if not code:
-                        continue
-                    sid = self._resolve_store_id(code, fmt)
-                    if sid is None:
-                        continue
-                    addr = (it.get("address") or "").strip()
-                    picked.append({
-                        "store_id": int(sid),
-                        "format": fmt,
-                        "address": addr,
-                        "distance": round(d),
-                        "label": format_hub_label({"format": fmt, "address": addr}),
-                    })
+                    scored.append((d, fmt, it))
+            scored.sort(key=lambda t: t[0])
+            picked = []
+            seen_ids = set()
+            for d, fmt, it in scored:
+                if len(picked) >= limit:
+                    break
+                code = str(it.get("id") or "")
+                if not code or code in seen_ids:
+                    continue
+                sid = self._resolve_store_id(code, fmt)
+                if sid is None or sid in seen_ids:
+                    continue
+                seen_ids.add(code)
+                seen_ids.add(sid)
+                addr = (it.get("address") or "").strip()
+                picked.append({
+                    "store_id": int(sid),
+                    "format": fmt,
+                    "address": addr,
+                    "distance": round(d),
+                    "label": format_hub_label({"format": fmt, "address": addr}),
+                })
+            if picked:
                 return picked
-
-            result = _pick(supers, "super", super_limit) + _pick(hypers, "hyper", hyper_limit)
-            if result:
-                return result
 
         # Fallback: single hub per format from storefront_resolve_store(lat, lon)
         res = self.client.call_tool(

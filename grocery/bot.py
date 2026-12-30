@@ -692,9 +692,9 @@ class GroceryBot:
         try:
             city = infer_city(address)
             try:
-                hubs = prov.resolve_hubs(lat, lon, limit=7, city=city, super_limit=5, hyper_limit=2)
+                hubs = prov.resolve_hubs(lat, lon, limit=20, city=city)
             except TypeError:
-                hubs = prov.resolve_hubs(lat, lon, limit=7)
+                hubs = prov.resolve_hubs(lat, lon, limit=20)
         except Exception:
             hubs = []
         if not hubs:
@@ -706,7 +706,8 @@ class GroceryBot:
             )
         self.pending[chat_id] = {"kind": "lenta_hubs", "hubs": {str(h["store_id"]): h for h in hubs}}
         rows = [
-            [{"text": h["label"][:64], "callback_data": f"lenta_hub:{h['store_id']}"}]
+            [{"text": f"{h['label'][:52]} — {int(h['distance']) // 1000} км" if isinstance(h.get("distance"), (int, float)) else h['label'][:64],
+              "callback_data": f"lenta_hub:{h['store_id']}"}]
             for h in hubs
         ]
         rows.append(self._back_row("menu:address"))
