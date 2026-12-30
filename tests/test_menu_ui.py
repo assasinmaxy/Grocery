@@ -120,10 +120,13 @@ def test_menu_command_deletes_user_slash_message_and_old_profile_doc():
         "message_id": 55, "chat": {"id": 1, "type": "group"},
         "from": {"id": 5, "username": "u"}, "text": "/menu"}})
     assert 55 in _deleted_ids(api)
-    # saving profile a second time deletes old profile_message_id
+    # saving profile a second time deletes the previously sent profile.yaml document
     bot.save_profile(1, bot.profile(1))
+    first_profile_mid = bot.profile(1)["profile_message_id"]
     bot.save_profile(1, bot.profile(1))
-    assert 1 in _deleted_ids(api)
+    second_profile_mid = bot.profile(1)["profile_message_id"]
+    assert first_profile_mid != second_profile_mid
+    assert first_profile_mid in _deleted_ids(api)
 
 
 def test_cancel_prompt_cleans_up_bot_prompt():

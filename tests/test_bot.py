@@ -14,7 +14,12 @@ class FakeAPI:
         self.markups.append(kw.get("reply_markup"))
         return {"ok": True, "result": {"message_id": len(self.sent)}}
     def send_document(self, chat_id, filename, content, caption=None):
-        self.docs.append((chat_id, filename, content)); return {"ok": True, "result": {"message_id": 1, "document": {"file_id": "f"}}}
+        if not hasattr(self, "_doc_mid"):
+            self._doc_mid = 1000
+        self._doc_mid += 1
+        mid = self._doc_mid
+        self.docs.append((chat_id, filename, content))
+        return {"ok": True, "result": {"message_id": mid, "document": {"file_id": f"f{mid}"}}}
     def call_json(self, method, payload):
         self.callbacks.append((method, payload))
         if method == "editMessageText":

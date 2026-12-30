@@ -340,6 +340,11 @@ class _MiniAPI:
     def get_file(self, file_id):
         return {}
 
+    def send_document(self, chat_id, filename, content, caption=None):
+        self._doc = getattr(self, "_doc", 500)
+        self._doc += 1
+        return {"ok": True, "result": {"message_id": self._doc, "document": {"file_id": f"df{self._doc}"}}}
+
     def download_file(self, path):
         return b""
 
@@ -383,3 +388,40 @@ def test_handle_update_restores_profile_from_document(monkeypatch):
     assert bot.profile(1)["budget"] == 8888
     assert bot.state.get_profile_ref(1) == {"message_id": 501, "file_id": "f501"}
     assert any("Профиль восстановлен" in t for _, t in api.sent)
+
+
+def test_profile_docs_tracking_and_single_file_cleanup():
+    from grocery.bot import GroceryBot
+    from grocery.telegram_api import TelegramAPI
+
+    api = _MiniAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    bot.profile(1)
+    bot.save_profile(1, bot.profile(1))
+    first = bot.profile(1)["profile_message_id"]
+    docs1 = bot.state.list_profile_docs(1)
+    assert [d["message_id"] for d in docs1] == [first]
+
+    bot.save_profile(1, bot.profile(1))
+    second = bot.profile(1)["profile_message_id"]
+    assert second != first
+    docs2 = bot.state.list_profile_docs(1)
+    assert [d["message_id"] for d in docs2] == [second]
+    assert bot.state.get_profile_ref(1)["message_id"] == second
+
+    # Stale untracked ref from an older message is also cleaned up on save
+    bot.state.set_profile_ref(1, 777, "stale_file")
+    bot.save_profile(1, bot.profile(1))
+    third = bot.profile(1)["profile_message_id"]
+    assert third != second
+    assert [d["message_id"] for d in bot.state.list_profile_docs(1)] == [third]
+
+
+def test_state_profile_docs_helpers(tmp_path):
+    from grocery.state import State
+    st = State(str(tmp_path / "s.sqlite"))
+    st.add_profile_doc(1, 10, "f10")
+    st.add_profile_doc(1, 11, "f11")
+    assert [d["message_id"] for d in st.list_profile_docs(1)] == [10, 11]
+    st.remove_profile_doc(1, 10)
+    assert [d["message_id"] for d in st.list_profile_docs(1)] == [11]

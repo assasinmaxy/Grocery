@@ -1,6 +1,6 @@
 """Grocery Telegram bot — MVP skeleton per TZ v0.7.1."""
 from __future__ import annotations
-import os, sys, json, time, traceback
+import os, sys, json, time, traceback, threading
 from datetime import datetime
 from typing import Dict, List, Optional
 
@@ -77,6 +77,7 @@ class GroceryBot:
         self._last_sched: Dict[int, str] = {}
         self._last_preflight: Dict[int, str] = {}
         self._last_menu_msg: Dict[int, int] = {}
+        self._profile_lock = threading.RLock()
 
     # ---------- profile ----------
     def profile(self, chat_id: int) -> dict:
@@ -102,6 +103,8 @@ class GroceryBot:
                     data["chat_id"] = chat_id
                     data["profile_message_id"] = ref.get("message_id")
                     data["profile_file_id"] = ref["file_id"]
+                    if ref.get("message_id"):
+                        self.state.add_profile_doc(chat_id, ref["message_id"], ref["file_id"])
                     return data
             chat = self.api.get_chat(chat_id)
             pinned = chat.get("pinned_message") or {}
@@ -119,6 +122,8 @@ class GroceryBot:
             data["profile_message_id"] = pinned.get("message_id")
             data["profile_file_id"] = file_id
             self.state.set_profile_ref(chat_id, pinned.get("message_id"), file_id)
+            if pinned.get("message_id"):
+                self.state.add_profile_doc(chat_id, pinned.get("message_id"), file_id)
             return data
         except Exception:
             return None
@@ -141,28 +146,44 @@ class GroceryBot:
             data["profile_file_id"] = file_id
             self.profiles[chat_id] = data
             self.state.set_profile_ref(chat_id, msg_id, file_id)
+            if msg_id:
+                self.state.add_profile_doc(chat_id, msg_id, file_id)
             self.send(chat_id, "Профиль восстановлен из profile.yaml.")
         except Exception:
             traceback.print_exc()
 
     def save_profile(self, chat_id: int, profile: dict):
         self.profiles[chat_id] = profile
-        # store in chat as document (profile.yaml) — never pinned
-        try:
-            content = to_yaml(profile).encode("utf-8")
-            res = self.api.send_document(chat_id, "profile.yaml", content, caption="Профиль чата (обновлён)")
-            if res.get("ok"):
-                old_pid = profile.get("profile_message_id")
-                if old_pid:
-                    self._delete_message(chat_id, old_pid)
-                mid = res["result"]["message_id"]
-                fid = res["result"].get("document", {}).get("file_id")
-                profile["profile_message_id"] = mid
-                profile["profile_file_id"] = fid
-                if fid:
-                    self.state.set_profile_ref(chat_id, mid, fid)
-        except Exception:
-            traceback.print_exc()
+        # store in chat as document (profile.yaml) — never pinned, always a single file
+        with self._profile_lock:
+            try:
+                content = to_yaml(profile).encode("utf-8")
+                res = self.api.send_document(chat_id, "profile.yaml", content, caption="Профиль чата (обновлён)")
+                if res.get("ok"):
+                    mid = res["result"]["message_id"]
+                    fid = res["result"].get("document", {}).get("file_id")
+                    # Delete every previously sent profile.yaml (tracked in SQLite + current ref)
+                    stale = set()
+                    old_pid = profile.get("profile_message_id")
+                    if old_pid:
+                        stale.add(old_pid)
+                    ref_old = self.state.get_profile_ref(chat_id)
+                    if ref_old and ref_old.get("message_id"):
+                        stale.add(ref_old["message_id"])
+                    for doc in self.state.list_profile_docs(chat_id):
+                        if doc.get("message_id"):
+                            stale.add(doc["message_id"])
+                    for stale_pid in stale:
+                        if stale_pid and stale_pid != mid:
+                            self._delete_message(chat_id, stale_pid)
+                            self.state.remove_profile_doc(chat_id, stale_pid)
+                    profile["profile_message_id"] = mid
+                    profile["profile_file_id"] = fid
+                    if fid:
+                        self.state.set_profile_ref(chat_id, mid, fid)
+                        self.state.add_profile_doc(chat_id, mid, fid)
+            except Exception:
+                traceback.print_exc()
 
     # ---------- commands ----------
     def handle_update(self, upd: dict):

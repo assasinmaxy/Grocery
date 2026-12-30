@@ -15,6 +15,9 @@ class State:
         c = self.conn
         c.execute("""CREATE TABLE IF NOT EXISTS profile_refs(
             chat_id INTEGER PRIMARY KEY, message_id INTEGER, file_id TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS profile_docs(
+            chat_id INTEGER, message_id INTEGER, file_id TEXT, ts REAL,
+            PRIMARY KEY(chat_id, message_id))""")
         c.execute("""CREATE TABLE IF NOT EXISTS messages(
             chat_id INTEGER, message_id INTEGER, author TEXT, text TEXT, ts REAL,
             edited INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, PRIMARY KEY(chat_id, message_id))""")
@@ -68,6 +71,27 @@ class State:
             (chat_id, run_date),
         ).fetchone()
         return row is not None
+
+    def add_profile_doc(self, chat_id: int, message_id: int, file_id: str):
+        """Remember every profile.yaml message sent to the chat (for cleanup)."""
+        if not message_id:
+            return
+        self.conn.execute(
+            "INSERT INTO profile_docs(chat_id,message_id,file_id,ts) VALUES(?,?,?,?)"
+            " ON CONFLICT(chat_id,message_id) DO UPDATE SET file_id=excluded.file_id",
+            (chat_id, message_id, file_id, time.time()),
+        )
+        self.conn.commit()
+
+    def list_profile_docs(self, chat_id: int) -> List[Dict]:
+        rows = self.conn.execute(
+            "SELECT message_id, file_id FROM profile_docs WHERE chat_id=? ORDER BY ts", (chat_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def remove_profile_doc(self, chat_id: int, message_id: int):
+        self.conn.execute("DELETE FROM profile_docs WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+        self.conn.commit()
 
     def set_profile_ref(self, chat_id: int, message_id: int, file_id: str):
         self.conn.execute(
