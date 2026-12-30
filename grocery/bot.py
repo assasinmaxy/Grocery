@@ -1705,6 +1705,7 @@ class GroceryBot:
             if len(cands_ids) > 1:
                 self._update_progress(chat_id, progress_mid, "Сборка корзины: проверка остатков по ближайшим магазинам...")
                 dropped_keys = set()
+                hub_notes: List[str] = []
                 snapshot = list(picks["lenta"])
                 for it in snapshot:
                     try:
@@ -1744,10 +1745,31 @@ class GroceryBot:
                     for c in cands_all:
                         if c.get("id") == it.get("id"):
                             continue
-                        # make sure it is the same kind of product, not a random search hit
-                        rel, _bt = rank_candidates(w_match, [c], p.get("manifest") or []) if w_match else ([c], 0)
-                        if w_match and (not rel or _bt >= 3):
-                            continue
+                        # Same kind of product only: the head noun must match and the
+                        # candidate must not be a conflicting category (e.g. майонез for
+                        # "острый соус", сладкий сироп for "мандарины").
+                        if w_match:
+                            from .ranking import (query_parts as _qparts, tokenize as _tok,
+                                                  _matches_any as _m_any)
+                            _head, _mod = _qparts(w_match.text or w_match.name)
+                            c_toks = _tok(c.get("name") or "")
+                            if _head and not _m_any(_head, c_toks):
+                                continue
+                            # The product noun must be near the start: "Мандарины" must not
+                            # become "Средство моющее ... Мандарин".
+                            if _head and c_toks:
+                                from .ranking import _first_match_pos as _fmp
+                                pos = _fmp(_head, c_toks)
+                                if pos is None or pos > 3:
+                                    continue
+                            w_low = (w_match.text or w_match.name).lower()
+                            c_low = (c.get("name") or "").lower()
+                            bad_words = ("майонез", "кетчуп", "сгущ", "сироп", "варень", "джем", "конфет", "шоколад")
+                            if any(bw in c_low for bw in bad_words) and not any(bw in w_low for bw in bad_words):
+                                continue
+                            rel, bt = rank_candidates(w_match, [c], p.get("manifest") or [])
+                            if not rel or bt >= 3:
+                                continue
                         try:
                             if lenta_prov.worst_stock(c.get("id")) == 0:
                                 continue
@@ -1766,16 +1788,26 @@ class GroceryBot:
                                     "q": q_amt, "url": best_alt.get("url"), "image": best_alt.get("image") or "",
                                 }
                                 break
+                        hub_notes.append(
+                            f"«{it.get('wish_name') or it.get('name')}»: замена на «{best_alt.get('name')}» — "
+                            "исходного товара нет в одном из ближайших магазинов Ленты."
+                        )
                         self.audit.log("lenta_hub_stock_swap", {
                             "old": it.get("name"), "new": best_alt.get("name"),
                             "candidates": lenta_prov.stock_across_candidates(best_alt["id"]),
                         }, chat_id=chat_id)
                     else:
                         dropped_keys.add(it.get("key"))
+                        hub_notes.append(
+                            f"«{it.get('wish_name') or it.get('name')}» убрано: не нашлось в наличии во всех "
+                            "ближайших магазинах Ленты."
+                        )
                         self.audit.log("lenta_hub_stock_drop", {"name": it.get("name")}, chat_id=chat_id)
                 if dropped_keys:
                     picks["lenta"] = [x for x in picks["lenta"] if x.get("key") not in dropped_keys]
                 totals["lenta"] = sum((x.get("price") or 0) * (x.get("q") or 1) for x in picks["lenta"])
+                if hub_notes:
+                    llm_warnings.extend(hub_notes)
         self._update_progress(chat_id, progress_mid, "Сборка корзины: расчёт корзин...")
         need_cart_check = (
             used_llm_parse
@@ -1785,7 +1817,7 @@ class GroceryBot:
             try:
                 self.llm_calls += 1
                 all_items = [{"name": it.get("name"), "store": sid} for sid, its in picks.items() for it in its]
-                llm_warnings = self.llm.check_cart([w.name for w in wishes], all_items) or []
+                llm_warnings = list(llm_warnings) + (self.llm.check_cart([w.name for w in wishes], all_items) or [])
             except Exception:
                 traceback.print_exc()
 
