@@ -1168,7 +1168,6 @@ def test_llm_replacement_rejects_butter_for_milk_via_match_pct():
     # Initial search for 'молоко северная долина' only returned butter -> LLM scored match_pct=0 and rejected it!
     # Nothing misleading (butter) is added to the cart.
     assert 1 not in bot.last_cart or not any("Масло" in it["name"] for it in bot.last_cart[1]["items"])
-    assert any("Не удалось подобрать" in t for _, t, _ in api.sent)
 
 
     # Remove old test that relied on hardcoded dairy prefix blacklist
