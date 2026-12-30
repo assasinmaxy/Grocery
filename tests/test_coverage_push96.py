@@ -1102,3 +1102,84 @@ def test_restore_profile_document_deletes_oldest_bot_profile_file():
     assert 500 in api.deleted
     assert bot.state.get_profile_ref(1)["message_id"] == 777
     assert [d["message_id"] for d in bot.state.list_profile_docs(1)] == [777]
+
+
+def test_rebuild_keeps_weight_and_qty_from_original_text():
+    """Regression: rebuild stored only w.name, losing '3 кг' and '10 пачек'."""
+    from grocery.bot import GroceryBot
+    from grocery.parsing import parse_wish
+
+    class _API:
+        def __init__(self):
+            self.sent = []
+            self._mid = 100
+
+        def call_json(self, m, p=None):
+            return {"ok": True, "result": {"message_id": (p or {}).get("message_id", 1)}}
+
+        def send_message(self, chat_id, text, **kw):
+            self._mid += 1
+            self.sent.append((self._mid, text, kw.get("reply_markup")))
+            return {"ok": True, "result": {"message_id": self._mid}}
+
+        def get_chat(self, cid):
+            return {}
+
+        def send_document(self, *a, **k):
+            return {"ok": True, "result": {"message_id": 1}}
+
+    class _Lenta:
+        id = "lenta"
+        name = "Лента"
+
+        def search(self, q, limit=10, page=1, **kw):
+            if page > 1:
+                return []
+            ql = q.lower()
+            if "картоф" in ql:
+                return [{"id": "1", "name": "Картофель белый мытый, весовой", "price": 37.5,
+                         "rating": {"average": 4.6, "count": 10}}]
+            if "молок" in ql:
+                return [{"id": "2", "name": "Молоко ультрапастеризованное СЕВЕРНАЯ ДОЛИНА 3,2%, 950г",
+                         "price": 92.99, "rating": {"average": 4.8, "count": 50}}]
+            return []
+
+        def create_cart(self, items):
+            return {"url": "https://lenta.com/basket/?share_id=z"}
+
+    api = _API()
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _Lenta()}, api=api)
+    p = bot.profile(1)
+    p["stores"] = ["lenta"]
+    bot._run_with_wishes(1, [parse_wish("Картофель 3 кг"),
+                             parse_wish("Молоко 10 пачек северная долина")], trigger="rebuild")
+    items = {i["name"]: i["q"] for i in bot.last_cart[1]["items"]}
+    assert any("Картофель" in k and q == 3 for k, q in items.items()), items
+    assert any("Молоко" in k and q == 10 for k, q in items.items()), items
+
+
+def test_update_manifest_skips_address_like_entry():
+    from grocery.bot import GroceryBot
+    from grocery.parsing import parse_wish
+
+    class _API:
+        def __init__(self):
+            self.sent = []
+
+        def call_json(self, m, p=None):
+            return {"ok": True}
+
+        def send_message(self, chat_id, text, **kw):
+            self.sent.append(text)
+            return {"ok": True, "result": {"message_id": 1}}
+
+        def get_chat(self, cid):
+            return {}
+
+    bot = GroceryBot(token="x", db_path=":memory:", api=_API())
+    p = bot.profile(1)
+    p["address"] = "Москва Ильменский проезд 14 корпус 3"
+    bot.update_manifest(1, [parse_wish("Москва Ильменский проезд 14к3"), parse_wish("Сыр пармезан")])
+    manifest_items = [m["item"] for m in bot.profile(1)["manifest"]]
+    assert "Сыр пармезан" in manifest_items
+    assert not any("Ильменский" in x or "проезд" in x.lower() for x in manifest_items), manifest_items

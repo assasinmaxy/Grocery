@@ -289,10 +289,12 @@ class GroceryBot:
         self._run_with_wishes(chat_id, ws, trigger="add")
 
     def _run_with_wishes(self, chat_id: int, wishes, trigger: str = "command"):
-        # store wishes as messages so run_purchase picks them up
+        # Store wishes as chat messages so run_purchase picks them up. Keep the ORIGINAL
+        # text ("Картофель 3 кг", "Молоко 10 пачек") — otherwise weight/qty is lost on rebuild.
         self.state.clear_messages(chat_id)
         for i, w in enumerate(wishes):
-            self.state.save_message(chat_id, 900000 + i, "u", w.name)
+            text = (getattr(w, "text", None) or getattr(w, "name", "") or "").strip()
+            self.state.save_message(chat_id, 900000 + i, "u", text)
         self.run_purchase(chat_id, trigger=trigger)
 
     def cmd(self, chat_id: int, msg: dict, text: str):
@@ -2294,9 +2296,17 @@ class GroceryBot:
 
     def update_manifest(self, chat_id: int, wishes):
         p = self.profile(chat_id)
+        addr = (p.get("address") or "").strip().lower()
         for w in wishes:
-            if not any(m["item"].lower() == w.name.lower() for m in p["manifest"]):
-                p["manifest"].append({"item": w.name, "level": "normal"})
+            nm = (w.name or "").strip()
+            low = nm.lower()
+            if not nm:
+                continue
+            # Never store the delivery address (or look-alike garbage) as a product preference
+            if addr and (low in addr or addr in low or any(k in low for k in ("проезд", "улица", "корпус", "д.", "к.") ) and any(ch.isdigit() for ch in low)):
+                continue
+            if not any(m["item"].lower() == low for m in p["manifest"]):
+                p["manifest"].append({"item": nm, "level": "normal"})
         self.profiles[chat_id] = p
 
     def send_run(self, chat_id, links, warnings, mode, total, trigger):
