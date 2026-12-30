@@ -30,6 +30,17 @@ def _extract_availability(it: Dict[str, Any]) -> Optional[bool]:
     return None
 
 
+def _extract_image(it: Dict[str, Any]) -> str:
+    imgs = it.get("images") or []
+    if isinstance(imgs, list) and imgs:
+        first = imgs[0]
+        if isinstance(first, dict):
+            return str(first.get("medium") or first.get("large") or first.get("small") or "")
+        if isinstance(first, str):
+            return first
+    return str(it.get("image") or "")
+
+
 class VkusVillProvider(StoreProvider):
     id = "vkusvill"
     name = "ВкусВилл"
@@ -53,6 +64,7 @@ class VkusVillProvider(StoreProvider):
                 "weight": it.get("weight"),
                 "rating": it.get("rating"),
                 "url": it.get("url"),
+                "image": _extract_image(it),
                 "available": _extract_availability(it),
                 "store": self.id,
             })

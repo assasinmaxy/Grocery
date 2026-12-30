@@ -76,6 +76,13 @@ class TelegramAPI:
         payload.update(kwargs)
         return self.call_json("sendMessage", payload)
 
+    def send_photo(self, chat_id, photo: str, caption: str = "", **kwargs) -> dict:
+        payload = {"chat_id": chat_id, "photo": photo}
+        if caption:
+            payload["caption"] = caption[:1024]
+        payload.update(kwargs)
+        return self.call_json("sendPhoto", payload)
+
     def send_document(self, chat_id, filename: str, content: bytes, caption: str | None = None) -> dict:
         # multipart via urllib
         boundary = "----groceryBoundary"

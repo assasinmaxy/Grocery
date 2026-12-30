@@ -1468,13 +1468,15 @@ class GroceryBot:
                 q = compute_order_qty(w_obj, best)
                 item_rec = {
                     "id": best["id"], "q": q, "name": best.get("name"), "price": price,
-                    "url": best.get("url"), "key": wkey, "tier": best_tier, "store": sid,
+                    "url": best.get("url"), "image": best.get("image") or "",
+                    "key": wkey, "tier": best_tier, "store": sid,
                     "wish_name": w_obj.name, "wish_text": w_obj.text or w_obj.name,
                 }
                 items.append(item_rec)
                 wish_map[wkey]["stores"][sid] = item_rec
                 alt_list = [
-                    {"id": c["id"], "name": c.get("name"), "price": c.get("price") or 0, "url": c.get("url"), "store": sid}
+                    {"id": c["id"], "name": c.get("name"), "price": c.get("price") or 0,
+                     "url": c.get("url"), "image": c.get("image") or "", "store": sid}
                     for i_c, c in enumerate(cands) if i_c != chosen_idx
                 ][:15]
                 if alt_list and wkey not in alternatives_by_key:
@@ -1589,6 +1591,7 @@ class GroceryBot:
                                 "price": price,
                                 "q": q_amt,
                                 "url": best.get("url"),
+                                "image": best.get("image") or "",
                                 "tier": best_tier,
                             }
                             picks[sid][idx - 1] = new_rec
@@ -1596,7 +1599,8 @@ class GroceryBot:
                                 wish_map[wkey]["stores"][sid] = new_rec
                             if len(ordered) > 1:
                                 alternatives_by_key[wkey] = [
-                                    {"id": c["id"], "name": c.get("name"), "price": c.get("price") or 0, "url": c.get("url"), "store": sid}
+                                    {"id": c["id"], "name": c.get("name"), "price": c.get("price") or 0,
+                                     "url": c.get("url"), "image": c.get("image") or "", "store": sid}
                                     for c in ordered[1:16]
                                 ]
                             replaced_any = True
@@ -1827,10 +1831,55 @@ class GroceryBot:
                 "chosen_name": it.get("name"),
                 "chosen_id": it.get("id"),
                 "store": it.get("store"),
+                "image": it.get("image") or "",
                 "text": q_text,
                 "alternatives": alts_map.get(wkey, []),
             })
         return items_out
+
+    def _send_card_with_photo(self, chat_id: int, text: str, image: str = "", reply_markup: dict | None = None):
+        """Send a card with a product photo when available; fall back to text."""
+        if image and hasattr(self.api, "send_photo"):
+            try:
+                res = self.api.send_photo(chat_id, image, caption=text, reply_markup=reply_markup)
+                if isinstance(res, dict) and res.get("ok"):
+                    return res, True
+            except Exception:
+                pass
+        return self.send(chat_id, text, reply_markup=reply_markup), False
+
+    def _edit_card_with_photo(self, chat_id: int, message_id: int, text: str, image: str = "",
+                              has_photo: bool = False, reply_markup: dict | None = None):
+        """Update a clarification card, swapping photo when possible."""
+        if image and has_photo:
+            payload = {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "media": {"type": "photo", "media": image, "caption": text[:1024]},
+            }
+            if reply_markup is not None:
+                payload["reply_markup"] = reply_markup
+            try:
+                res = self.api.call_json("editMessageMedia", payload)
+                if isinstance(res, dict) and res.get("ok"):
+                    return True
+            except Exception:
+                pass
+        if has_photo:
+            payload = {"chat_id": chat_id, "message_id": message_id, "caption": text[:1024]}
+            if reply_markup is not None:
+                payload["reply_markup"] = reply_markup
+            try:
+                res = self.api.call_json("editMessageCaption", payload)
+                if isinstance(res, dict) and res.get("ok"):
+                    return True
+            except Exception:
+                pass
+        payload = {"chat_id": chat_id, "message_id": message_id, "text": text}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        self.api.call_json("editMessageText", payload)
+        return False
 
     def _send_question_cards(self, chat_id: int, q_items: List[dict]) -> List[str]:
         """Send one message per clarification question with Да / Убрать / Замена buttons."""
@@ -1840,14 +1889,16 @@ class GroceryBot:
         store = self.pending_questions.setdefault(chat_id, {})
         for idx, q in enumerate(q_items):
             qid = f"{int(time.time()) % 100000}_{idx}"
-            store[qid] = dict(q)
-            qids.append(qid)
+            rec = dict(q)
             kb = {"inline_keyboard": [[
                 {"text": "Да", "callback_data": f"q:{qid}:yes"},
                 {"text": "Убрать", "callback_data": f"q:{qid}:no"},
                 {"text": "Замена", "callback_data": f"q:{qid}:alt"},
             ]]}
-            self.send(chat_id, q["text"], reply_markup=kb)
+            _res, used_photo = self._send_card_with_photo(chat_id, q["text"], q.get("image") or "", reply_markup=kb)
+            rec["has_photo"] = used_photo
+            store[qid] = rec
+            qids.append(qid)
         return qids
 
     def _maybe_finalize_after_question(self, chat_id: int, qid: str):
@@ -1870,11 +1921,11 @@ class GroceryBot:
         if action == "yes":
             self.set_manifest_item(chat_id, q["chosen_name"], "normal")
             self.audit.log("question_yes", {"wish": q.get("wish_name"), "chosen": q.get("chosen_name"), "store": q.get("store")}, chat_id=chat_id)
-            self.api.call_json("editMessageText", {
-                "chat_id": chat_id,
-                "message_id": message_id,
-                "text": f"Подтверждено: «{q['wish_name']}» → {q['chosen_name']}",
-            })
+            self._edit_card_with_photo(
+                chat_id, message_id,
+                f"Подтверждено: «{q['wish_name']}» → {q['chosen_name']}",
+                has_photo=bool(q.get("has_photo")),
+            )
             store.pop(qid, None)
             self._maybe_finalize_after_question(chat_id, qid)
         elif action == "no":
@@ -1894,11 +1945,11 @@ class GroceryBot:
                     if not (it.get("key") == wkey and (not target_store or it.get("store") == target_store))
                 ]
             self.audit.log("question_remove", {"wish": q.get("wish_name"), "removed": q.get("chosen_name"), "key": wkey, "store": target_store}, chat_id=chat_id)
-            self.api.call_json("editMessageText", {
-                "chat_id": chat_id,
-                "message_id": message_id,
-                "text": f"Убрано из корзины: {q['chosen_name']}",
-            })
+            self._edit_card_with_photo(
+                chat_id, message_id,
+                f"Убрано из корзины: {q['chosen_name']}",
+                has_photo=bool(q.get("has_photo")),
+            )
             store.pop(qid, None)
             self._maybe_finalize_after_question(chat_id, qid)
         elif action == "alt":
@@ -1920,11 +1971,11 @@ class GroceryBot:
                         if not (it.get("key") == wkey and (not target_store or it.get("store") == target_store))
                     ]
                 self.audit.log("question_alt_empty", {"wish": q.get("wish_name"), "store": target_store, "removed": True}, chat_id=chat_id)
-                self.api.call_json("editMessageText", {
-                    "chat_id": chat_id,
-                    "message_id": message_id,
-                    "text": f"Других вариантов для «{q['wish_name']}» не нашлось — позиция убрана из корзины.",
-                })
+                self._edit_card_with_photo(
+                    chat_id, message_id,
+                    f"Других вариантов для «{q['wish_name']}» не нашлось — позиция убрана из корзины.",
+                    has_photo=bool(q.get("has_photo")),
+                )
                 store.pop(qid, None)
                 self._maybe_finalize_after_question(chat_id, qid)
                 return
@@ -1932,6 +1983,7 @@ class GroceryBot:
             old_name = q.get("chosen_name")
             q["chosen_name"] = nxt["name"]
             q["chosen_id"] = nxt["id"]
+            q["image"] = nxt.get("image") or ""
             # Apply the replacement directly into pending_finalize picks for that store!
             target_store = nxt.get("store") or q.get("store")
             wkey = q.get("key")
@@ -1944,6 +1996,7 @@ class GroceryBot:
                             "name": nxt["name"],
                             "price": nxt.get("price", it.get("price", 0)),
                             "url": nxt.get("url", it.get("url")),
+                            "image": nxt.get("image") or it.get("image") or "",
                         }
                         break
             self.audit.log("question_alt", {"wish": q.get("wish_name"), "old": old_name, "new": nxt["name"], "store": target_store}, chat_id=chat_id)
@@ -1956,12 +2009,18 @@ class GroceryBot:
                 {"text": "Убрать", "callback_data": f"q:{qid}:no"},
                 {"text": "Замена", "callback_data": f"q:{qid}:alt"},
             ]]}
-            self.api.call_json("editMessageText", {
-                "chat_id": chat_id,
-                "message_id": message_id,
-                "text": q["text"],
-                "reply_markup": kb,
-            })
+            if not q.get("has_photo") and q.get("image"):
+                # Initial message was text-only; replace with a photo message for the alternative
+                self._delete_message(chat_id, message_id)
+                _res, used_photo = self._send_card_with_photo(chat_id, q["text"], q["image"], reply_markup=kb)
+                q["has_photo"] = used_photo
+            else:
+                self._edit_card_with_photo(
+                    chat_id, message_id, q["text"],
+                    image=q.get("image") or "",
+                    has_photo=bool(q.get("has_photo")),
+                    reply_markup=kb,
+                )
 
     def build_questions(self, chat_id: int, wishes, picks) -> List[str]:
         """Return short clarification lines according to profile question_level.

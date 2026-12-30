@@ -229,6 +229,7 @@ class LentaProvider(StoreProvider):
                 "package": it.get("package"),
                 "rating": {"average": it.get("rating"), "count": it.get("ratingCount")},
                 "url": it.get("url"),
+                "image": it.get("image") or "",
                 "store": self.id,
             })
         return out

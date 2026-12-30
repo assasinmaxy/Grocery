@@ -1122,6 +1122,89 @@ def test_llm_choose_candidates_batch_and_loop_guard(monkeypatch):
     assert prov.queries.count("соус табаско") <= 2
 
 
+def test_milk_severnaya_dolina_never_picks_butter():
+    w = parse_wish("Молоко 10 пачек северная долина")
+    cands = [
+        {"id": "butter", "name": "Масло сливочное СЕВЕРНОЕ МОЛОКО Из Вологды Традиционное 82,5%, 180г", "price": 199.99, "rating": {"average": 4.9, "count": 999}},
+        {"id": "milk", "name": "Молоко пастеризованное ДОМИК В ДЕРЕВНЕ 3,2%, 955г", "price": 129.99, "rating": {"average": 4.8, "count": 500}},
+    ]
+    ordered, tier = rank_candidates(w, cands)
+    assert ordered[0]["id"] == "milk"
+    assert tier <= 2
+
+
+def test_photo_cards_send_and_edit_with_fallback():
+    from grocery.stores.vkusvill import _extract_image
+    assert _extract_image({"images": [{"medium": "https://img/m.webp", "small": "https://img/s.webp"}]}) == "https://img/m.webp"
+    assert _extract_image({"images": ["https://img/1.jpg"]}) == "https://img/1.jpg"
+    assert _extract_image({"image": "https://img/lenta.png"}) == "https://img/lenta.png"
+    assert _extract_image({}) == ""
+
+    class _PhotoAPI(_FakeAPI):
+        def __init__(self, photo_ok=True):
+            super().__init__()
+            self.photos = []
+            self.media_edits = []
+            self.caption_edits = []
+            self.photo_ok = photo_ok
+
+        def send_photo(self, chat_id, photo, caption="", reply_markup=None):
+            self._mid += 1
+            self.photos.append((chat_id, photo, caption, reply_markup))
+            if not self.photo_ok:
+                return {"ok": False, "description": "bad photo"}
+            return {"ok": True, "result": {"message_id": self._mid}}
+
+        def call_json(self, method, params=None):
+            params = params or {}
+            if method == "editMessageMedia":
+                self.media_edits.append((params.get("chat_id"), params.get("message_id"), params.get("media")))
+                return {"ok": True, "result": {"message_id": params.get("message_id")}}
+            if method == "editMessageCaption":
+                self.caption_edits.append((params.get("chat_id"), params.get("message_id"), params.get("caption")))
+                return {"ok": True, "result": {"message_id": params.get("message_id")}}
+            return super().call_json(method, params)
+
+    api = _PhotoAPI(photo_ok=True)
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    qids = bot._send_question_cards(1, [{
+        "key": "k",
+        "wish_name": "Сыр",
+        "chosen_name": "Сыр А",
+        "chosen_id": "1",
+        "store": "lenta",
+        "image": "https://img/a.png",
+        "text": "Вы просили: «Сыр»\nВыбрали: Сыр А",
+        "alternatives": [{"id": "2", "name": "Сыр Б", "price": 200, "image": "https://img/b.png", "store": "lenta"}],
+    }])
+    assert len(api.photos) == 1 and api.photos[0][1] == "https://img/a.png"
+    assert bot.pending_questions[1][qids[0]]["has_photo"] is True
+
+    # Alt swaps photo via editMessageMedia
+    bot._handle_question_action(1, 11, qids[0], "alt")
+    assert len(api.media_edits) == 1 and api.media_edits[0][2]["media"] == "https://img/b.png"
+
+    # Yes closes card via editMessageCaption
+    bot._handle_question_action(1, 11, qids[0], "yes")
+    assert len(api.caption_edits) == 1 and "Подтверждено" in api.caption_edits[0][2]
+
+    # When send_photo fails, falls back gracefully to plain text message
+    api_fail = _PhotoAPI(photo_ok=False)
+    bot2 = GroceryBot(token="x", db_path=":memory:", api=api_fail)
+    qids2 = bot2._send_question_cards(1, [{
+        "key": "k",
+        "wish_name": "Сыр",
+        "chosen_name": "Сыр А",
+        "chosen_id": "1",
+        "store": "lenta",
+        "image": "https://img/bad.png",
+        "text": "Fallback card",
+        "alternatives": [],
+    }])
+    assert bot2.pending_questions[1][qids2[0]]["has_photo"] is False
+    assert any("Fallback card" in t for _, t, _ in api_fail.sent)
+
+
 def test_llm_helper_methods_and_headers(monkeypatch):
     client = LLMClient(api_key="k")
     monkeypatch.setattr(client, "chat", lambda *a, **k: '[{"name":"сыр","qty":1,"unit":"шт","source_message_id":1}]')
