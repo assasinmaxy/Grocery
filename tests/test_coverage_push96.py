@@ -1301,3 +1301,27 @@ def test_address_like_wish_is_skipped_in_run():
     wishes = [w for w in parse_messages(bot.state.get_messages(1)) if not w.unclear]
     kept = [w for w in wishes if not bot._looks_like_address(w.text or w.name, p["address"])]
     assert [w.name for w in kept] == ["Сыр пармезан"]
+
+
+def test_llm_parse_preserves_raw_text_and_quantity():
+    from grocery.bot import GroceryBot
+
+    class _LLM:
+        def parse_wishes(self, payload):
+            return [
+                {"name": "Картофель", "qty": 1, "unit": "шт", "source_message_id": 119},
+                {"name": "Молоко северная долина", "qty": 1, "unit": "шт", "source_message_id": 124},
+            ]
+
+    class _API(_ProbeAPI):
+        pass
+
+    bot = GroceryBot(token="x", db_path=":memory:", api=_API(), llm=_LLM())
+    msgs = [{"message_id": 119, "author": "u", "text": "Картофель 3 кг"},
+            {"message_id": 124, "author": "u", "text": "Молоко 10 пачек северная долина"}]
+    ws = bot._llm_parse(msgs)
+    by_name = {w.name: w for w in ws}
+    assert by_name["Картофель"].text == "Картофель 3 кг"
+    assert by_name["Картофель"].weight == 3.0
+    assert by_name["Молоко северная долина"].text == "Молоко 10 пачек северная долина"
+    assert by_name["Молоко северная долина"].qty == 10.0

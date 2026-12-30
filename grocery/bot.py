@@ -1452,6 +1452,7 @@ class GroceryBot:
             self.llm_calls += 1
             rows = self.llm.parse_wishes(payload)
             from .parsing import Wish
+            raw_by_mid = {m.get("message_id"): (m.get("text") or "") for m in msgs}
             wishes = []
             for r in rows:
                 w = Wish(
@@ -1465,10 +1466,23 @@ class GroceryBot:
                     only_exact=bool(r.get("only_exact")),
                     source_message_id=r.get("source_message_id"),
                     author=None,
-                    text=(r.get("name") or ""),
+                    # keep the ORIGINAL chat text (with "3 кг"/"10 пачек") so the
+                    # weight/quantity is never lost on later rebuilds
+                    text=(raw_by_mid.get(r.get("source_message_id")) or (r.get("name") or "")).strip(),
                 )
                 if w.weight is not None and w.weight_unit is None:
                     w.weight_unit = "кг"
+                if w.weight is None and w.qty <= 1:
+                    # fall back to the deterministic parser for "3 кг" / "10 пачек"
+                    try:
+                        from .parsing import parse_wish
+                        d = parse_wish(w.text or w.name)
+                        if d.weight is not None:
+                            w.weight, w.weight_unit, w.unit = d.weight, d.weight_unit, d.unit
+                        if d.qty > 1:
+                            w.qty = d.qty
+                    except Exception:
+                        pass
                 if not w.name:
                     continue
                 wishes.append(w)
