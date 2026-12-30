@@ -123,6 +123,28 @@ class GroceryBot:
         except Exception:
             return None
 
+    def _restore_profile_document(self, chat_id: int, msg: dict, doc: dict):
+        """Accept a resent/forwarded profile.yaml document and remember it as the chat profile."""
+        try:
+            file_id = doc.get("file_id")
+            if not file_id:
+                return
+            info = self.api.get_file(file_id)
+            fp = info.get("file_path")
+            if not fp:
+                return
+            content = self.api.download_file(fp)
+            data = from_yaml(content.decode("utf-8"))
+            data["chat_id"] = chat_id
+            msg_id = msg.get("message_id")
+            data["profile_message_id"] = msg_id
+            data["profile_file_id"] = file_id
+            self.profiles[chat_id] = data
+            self.state.set_profile_ref(chat_id, msg_id, file_id)
+            self.send(chat_id, "Профиль восстановлен из profile.yaml.")
+        except Exception:
+            traceback.print_exc()
+
     def save_profile(self, chat_id: int, profile: dict):
         self.profiles[chat_id] = profile
         # store in chat as document (profile.yaml) — never pinned
@@ -157,6 +179,10 @@ class GroceryBot:
         is_edit = "edited_message" in upd
         author = (msg.get("from") or {}).get("username") or str((msg.get("from") or {}).get("id"))
         in_setup = bool(self.setup_state.get(chat_id))
+        doc = msg.get("document") or {}
+        if doc and (doc.get("file_name") or "").endswith("profile.yaml"):
+            self._restore_profile_document(chat_id, msg, doc)
+            return
         if chat.get("type") in ("group", "supergroup") and not in_setup:
             if not text.startswith("/") and text.strip():
                 if not is_edit:
@@ -1320,8 +1346,17 @@ class GroceryBot:
         if prov and hasattr(prov, "set_token"):
             tok = self.oauth.load_tokens(chat_id)
             token = tok.get("access_token") if tok else None
-            if token:
-                prov.set_token(token)
+            if tok and tok.get("refresh_token"):
+                saved_at = tok.get("saved_at") or 0
+                expires_in = tok.get("expires_in") or 0
+                if expires_in and saved_at and time.time() > (float(saved_at) + float(expires_in) - 300):
+                    try:
+                        refreshed = self.oauth.refresh(chat_id)
+                        if refreshed:
+                            token = refreshed
+                    except Exception:
+                        traceback.print_exc()
+            prov.set_token(token)
         lenta = self.providers.get("lenta")
         if lenta and hasattr(lenta, "set_location"):
             p = self.profile(chat_id)

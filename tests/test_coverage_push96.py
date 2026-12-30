@@ -321,3 +321,65 @@ def test_bot_edit_card_with_photo_fallback_to_text():
     res = bot._edit_card_with_photo(1, 10, "text", image="https://img/a.png", has_photo=True)
     assert res is False
     assert calls == ["editMessageMedia", "editMessageCaption", "editMessageText"]
+
+
+class _MiniAPI:
+    def __init__(self):
+        self.sent = []
+
+    def call_json(self, method, params=None):
+        return {"ok": True}
+
+    def send_message(self, chat_id, text, **kwargs):
+        self.sent.append((chat_id, text))
+        return {"ok": True, "result": {"message_id": 1}}
+
+    def get_chat(self, chat_id):
+        return {}
+
+    def get_file(self, file_id):
+        return {}
+
+    def download_file(self, path):
+        return b""
+
+
+def test_apply_chat_token_refreshes_expired_oauth_token(monkeypatch):
+    import time as _time
+    from grocery.bot import GroceryBot
+
+    class _Store:
+        def __init__(self):
+            self.token = None
+            self.headers = {}
+
+        def set_token(self, tok):
+            self.token = tok
+            if tok:
+                self.headers["Authorization"] = f"Bearer {tok}"
+            else:
+                self.headers.pop("Authorization", None)
+
+    st = _Store()
+    bot = GroceryBot(token="x", db_path=":memory:", api=_MiniAPI(), providers={"vkusvill": st, "lenta": _Store()})
+    # expired token: saved_at far in the past, expires_in small
+    bot.profile(1)["oauth"] = {"client_id": "cid", "client_secret": "sec", "tokens": {
+        "access_token": "OLD", "refresh_token": "RT", "saved_at": _time.time() - 10000, "expires_in": 3600,
+    }}
+    monkeypatch.setattr(bot.oauth, "refresh", lambda cid: (bot.oauth.save_tokens(cid, {"access_token": "NEW", "refresh_token": "RT", "saved_at": _time.time(), "expires_in": 3600}) or "NEW"))
+    bot._apply_chat_token(1)
+    assert st.token == "NEW"
+    assert st.headers["Authorization"] == "Bearer NEW"
+
+
+def test_handle_update_restores_profile_from_document(monkeypatch):
+    api = _MiniAPI()
+    api.get_file = lambda fid: {"file_path": f"docs/{fid}.yaml"}
+    api.download_file = lambda fp: b"chat_id: 1\nbudget: 8888\n"
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    bot.handle_update({"update_id": 1, "message": {
+        "message_id": 501, "chat": {"id": 1, "type": "private"}, "from": {"id": 2, "is_bot": False},
+        "document": {"file_name": "profile.yaml", "file_id": "f501"}}})
+    assert bot.profile(1)["budget"] == 8888
+    assert bot.state.get_profile_ref(1) == {"message_id": 501, "file_id": "f501"}
+    assert any("Профиль восстановлен" in t for _, t in api.sent)

@@ -104,6 +104,8 @@ class VkusVillProvider(StoreProvider):
         self.token = token
         if token:
             self.client.headers["Authorization"] = f"Bearer {token}"
+        else:
+            self.client.headers.pop("Authorization", None)
 
     def check_auth(self) -> Dict[str, Any]:
         return {"authorized": bool(self.token), "account": None}
