@@ -222,6 +222,9 @@ class LentaProvider(StoreProvider):
         items = data.get("items", []) if isinstance(data, dict) else []
         out = []
         for it in items:
+            stock = it.get("stock")
+            if isinstance(stock, (int, float)) and stock <= 0:
+                continue  # never consider out-of-stock items at any stage
             out.append({
                 "id": it.get("id"),
                 "name": clean_product_name(it.get("name")),
@@ -230,6 +233,7 @@ class LentaProvider(StoreProvider):
                 "rating": {"average": it.get("rating"), "count": it.get("ratingCount")},
                 "url": it.get("url"),
                 "image": it.get("image") or "",
+                "available": (stock > 0) if isinstance(stock, (int, float)) else None,
                 "store": self.id,
             })
         return out

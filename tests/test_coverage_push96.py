@@ -52,6 +52,38 @@ def test_clean_product_name_decodes_html_entities():
     assert ln.search("молоко")[0]["name"] == "Молоко 3,2%"
 
 
+def test_vkusvill_search_available_quantity_filter_regression():
+    # Regression: authorized VkusVill returns available_quantity; 0 means out of stock
+    vv = VkusVillProvider()
+    captured = {}
+
+    def call_tool(tool, args):
+        captured["tool"] = tool
+        return {"data": {"items": [
+            {"id": 10, "name": "Молоко&nbsp;3,2%", "price": {"current": 120}, "available_quantity": 0},
+            {"id": 11, "name": "Молоко 2,5%", "price": {"current": 110}, "available_quantity": 7},
+        ]}}
+
+    vv.client.call_tool = call_tool
+    res = vv.search("молоко")
+    assert captured["tool"] == "vkusvill_products_search"
+    assert len(res) == 1 and res[0]["id"] == 11
+    assert res[0]["name"] == "Молоко 2,5%"
+
+
+def test_lenta_search_filters_out_of_stock(monkeypatch):
+    lp = LentaProvider()
+    lp.client.call_tool = lambda tool, args: {"data": {"items": [
+        {"id": 1, "name": "Молоко&nbsp;0%", "price": 100, "stock": 0},
+        {"id": 2, "name": "Молоко 3,2%", "price": 110, "stock": 42},
+        {"id": 3, "name": "Молоко 2,5%", "price": 120},
+    ]}}
+    res = lp.search("молоко")
+    assert [it["id"] for it in res] == [2, 3]
+    assert res[0]["available"] is True
+    assert res[1]["available"] is None
+
+
 # ---------- stores/lenta.py ----------
 def test_lenta_format_hub_label_and_geocode_empty(monkeypatch):
     assert format_hub_label({"type": "hypermarket", "address": "Москва, Ленина 1"}) == "Гипер Лента Ленина 1"
@@ -103,7 +135,28 @@ def test_vkusvill_extract_availability_variants():
     assert _extract_availability({"availability": {"status": "в наличии"}}) is True
     assert _extract_availability({"availability": "нет в наличии"}) is False
     assert _extract_availability({"availability": "в наличии"}) is True
+    # available_quantity (only for authorized requests) and string flags
+    assert _extract_availability({"available_quantity": 0}) is False
+    assert _extract_availability({"available_quantity": 5}) is True
+    assert _extract_availability({"available_quantity": None}) is None
+    assert _extract_availability({"availability": {"available_quantity": 0}}) is False
+    assert _extract_availability({"availability": {"available_quantity": 3}}) is True
+    assert _extract_availability({"available": "false"}) is False
+    assert _extract_availability({"available": "true"}) is True
+    assert _extract_availability({"stock": "0"}) is None  # non-numeric stock ignored
+
     vv = VkusVillProvider()
+    vv.client.call_tool = lambda tool, args: {"data": {"items": [
+        {"id": 1, "name": "Сыр&nbsp;Моцарелла", "price": {"current": 300}, "available_quantity": 0},
+        {"id": 2, "name": "Сыр Пармезан", "price": {"current": 400}, "available_quantity": 4},
+        {"id": 3, "name": "Сыр Гауда", "price": {"current": 350}},
+    ]}}
+    items = vv.search("сыр")
+    # out-of-stock item is excluded at the provider boundary; unknown stock is kept
+    assert [it["id"] for it in items] == [2, 3]
+    assert items[0]["available"] is True
+    assert items[1]["available"] is None
+
     assert vv.check_auth()["authorized"] is False
     vv.set_token("tok")
     assert vv.check_auth()["authorized"] is True

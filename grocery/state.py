@@ -13,6 +13,8 @@ class State:
 
     def _init(self):
         c = self.conn
+        c.execute("""CREATE TABLE IF NOT EXISTS profile_refs(
+            chat_id INTEGER PRIMARY KEY, message_id INTEGER, file_id TEXT)""")
         c.execute("""CREATE TABLE IF NOT EXISTS messages(
             chat_id INTEGER, message_id INTEGER, author TEXT, text TEXT, ts REAL,
             edited INTEGER DEFAULT 0, deleted INTEGER DEFAULT 0, PRIMARY KEY(chat_id, message_id))""")
@@ -66,6 +68,24 @@ class State:
             (chat_id, run_date),
         ).fetchone()
         return row is not None
+
+    def set_profile_ref(self, chat_id: int, message_id: int, file_id: str):
+        self.conn.execute(
+            "INSERT INTO profile_refs(chat_id,message_id,file_id) VALUES(?,?,?)"
+            " ON CONFLICT(chat_id) DO UPDATE SET message_id=excluded.message_id, file_id=excluded.file_id",
+            (chat_id, message_id, file_id),
+        )
+        self.conn.commit()
+
+    def get_profile_ref(self, chat_id: int) -> Optional[dict]:
+        row = self.conn.execute(
+            "SELECT message_id, file_id FROM profile_refs WHERE chat_id=?", (chat_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def clear_profile_ref(self, chat_id: int):
+        self.conn.execute("DELETE FROM profile_refs WHERE chat_id=?", (chat_id,))
+        self.conn.commit()
 
     def chat_ids(self):
         rows = self.conn.execute("SELECT DISTINCT chat_id FROM messages UNION SELECT DISTINCT chat_id FROM runs").fetchall()

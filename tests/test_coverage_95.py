@@ -888,6 +888,37 @@ def test_save_profile_does_not_pin_message():
     bot.save_profile(1, p)
     assert api.pinned == []
     assert p["profile_message_id"] is not None
+    # Profile reference is remembered locally in SQLite so it survives restart without pinning
+    ref = bot.state.get_profile_ref(1)
+    assert ref and ref["message_id"] == p["profile_message_id"]
+    assert ref["file_id"] == p["profile_file_id"]
+
+
+def test_profile_restores_from_sqlite_ref_without_pin():
+    api = _FakeAPI()
+    yaml_doc = "chat_id: 1\nbudget: 7777\noauth:\n  tokens:\n    access_token: tok123\n"
+    api.get_file = lambda fid: {"file_path": f"docs/{fid}.yaml"}
+    api.download_file = lambda fp: yaml_doc.encode("utf-8")
+
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    bot.state.set_profile_ref(1, 42, "file42")
+    loaded = bot.load_profile(1)
+    assert loaded["budget"] == 7777
+    assert loaded["profile_message_id"] == 42
+    assert loaded["profile_file_id"] == "file42"
+    assert loaded["oauth"]["tokens"]["access_token"] == "tok123"
+
+
+def test_profile_ref_falls_back_to_pinned_document():
+    api = _FakeAPI()
+    yaml_doc = "chat_id: 1\nbudget: 3210\n"
+    api.get_chat = lambda cid: {"pinned_message": {"message_id": 77, "document": {"file_id": "fp77"}}}
+    api.get_file = lambda fid: {"file_path": f"docs/{fid}.yaml"}
+    api.download_file = lambda fp: yaml_doc.encode("utf-8")
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    loaded = bot.load_profile(1)
+    assert loaded["budget"] == 3210
+    assert bot.state.get_profile_ref(1) == {"message_id": 77, "file_id": "fp77"}
 
 
 def test_lenta_resolve_hubs_returns_5_super_and_2_hyper(monkeypatch):

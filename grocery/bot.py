@@ -86,8 +86,23 @@ class GroceryBot:
         return self.profiles[chat_id]
 
     def load_profile(self, chat_id: int) -> Optional[dict]:
-        """Read profile.yaml from the pinned profile message in the chat (PII stays in chat)."""
+        """Read profile.yaml from the chat (PII stays in chat; index kept in local SQLite).
+
+        The profile document is NOT pinned any more, so we remember its file_id in
+        local SQLite; fall back to a pinned document for old chats.
+        """
         try:
+            ref = self.state.get_profile_ref(chat_id)
+            if ref and ref.get("file_id"):
+                info = self.api.get_file(ref["file_id"])
+                fp = info.get("file_path")
+                if fp:
+                    content = self.api.download_file(fp)
+                    data = from_yaml(content.decode("utf-8"))
+                    data["chat_id"] = chat_id
+                    data["profile_message_id"] = ref.get("message_id")
+                    data["profile_file_id"] = ref["file_id"]
+                    return data
             chat = self.api.get_chat(chat_id)
             pinned = chat.get("pinned_message") or {}
             doc = pinned.get("document") or {}
@@ -103,13 +118,14 @@ class GroceryBot:
             data["chat_id"] = chat_id
             data["profile_message_id"] = pinned.get("message_id")
             data["profile_file_id"] = file_id
+            self.state.set_profile_ref(chat_id, pinned.get("message_id"), file_id)
             return data
         except Exception:
             return None
 
     def save_profile(self, chat_id: int, profile: dict):
         self.profiles[chat_id] = profile
-        # store in chat as document (profile.yaml)
+        # store in chat as document (profile.yaml) — never pinned
         try:
             content = to_yaml(profile).encode("utf-8")
             res = self.api.send_document(chat_id, "profile.yaml", content, caption="Профиль чата (обновлён)")
@@ -117,8 +133,12 @@ class GroceryBot:
                 old_pid = profile.get("profile_message_id")
                 if old_pid:
                     self._delete_message(chat_id, old_pid)
-                profile["profile_message_id"] = res["result"]["message_id"]
-                profile["profile_file_id"] = res["result"].get("document", {}).get("file_id")
+                mid = res["result"]["message_id"]
+                fid = res["result"].get("document", {}).get("file_id")
+                profile["profile_message_id"] = mid
+                profile["profile_file_id"] = fid
+                if fid:
+                    self.state.set_profile_ref(chat_id, mid, fid)
         except Exception:
             traceback.print_exc()
 

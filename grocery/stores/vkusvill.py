@@ -5,11 +5,32 @@ from ..mcp_client import MCPClient
 
 def _extract_availability(it: Dict[str, Any]) -> Optional[bool]:
     """Return True/False if VkusVill API reported stock status, else None."""
+    # VkusVill returns available_quantity only for authenticated requests.
+    for key in ("available_quantity", "availableQuantity"):
+        if key in it and it[key] is not None:
+            try:
+                return float(it[key]) > 0
+            except (TypeError, ValueError):
+                pass
     for key in ("available", "is_available", "in_stock", "inStock"):
-        if key in it and isinstance(it[key], bool):
-            return it[key]
+        if key in it:
+            v = it[key]
+            if isinstance(v, bool):
+                return v
+            if isinstance(v, str):
+                low = v.strip().lower()
+                if low in ("false", "0", "no", "нет", "out_of_stock", "unavailable", "нет в наличии"):
+                    return False
+                if low in ("true", "1", "yes", "да", "in_stock", "available", "в наличии"):
+                    return True
     av = it.get("availability")
     if isinstance(av, dict):
+        for key in ("available_quantity", "availableQuantity"):
+            if key in av and av[key] is not None:
+                try:
+                    return float(av[key]) > 0
+                except (TypeError, ValueError):
+                    pass
         for key in ("available", "in_stock", "is_available"):
             if key in av and isinstance(av[key], bool):
                 return av[key]
@@ -56,6 +77,9 @@ class VkusVillProvider(StoreProvider):
         items = data.get("items", []) if isinstance(data, dict) else []
         out = []
         for it in items:
+            avail = _extract_availability(it)
+            if avail is False:
+                continue  # never consider out-of-stock items at any stage
             out.append({
                 "id": it.get("id"),
                 "name": clean_product_name(it.get("name")),
@@ -65,7 +89,7 @@ class VkusVillProvider(StoreProvider):
                 "rating": it.get("rating"),
                 "url": it.get("url"),
                 "image": _extract_image(it),
-                "available": _extract_availability(it),
+                "available": avail,
                 "store": self.id,
             })
         return out
