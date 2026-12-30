@@ -591,28 +591,27 @@ def test_state_run_recording_and_clear(tmp_path):
     assert st.get_messages(1) == []
 
 
-def test_bot_oauth_callback_fallback_and_show_lenta_hubs():
+def test_bot_oauth_callback_fallback_and_lenta_format_screen():
     api = _FakeAPI()
 
     class _LN:
         id = "lenta"
         name = "Лента"
 
-        def resolve_hubs(self, lat, lon, limit=5):
-            return [
-                {"store_id": "101", "label": "Гипер Лента Тест 1", "address": "Тест 1", "type": "hyper"},
-                {"store_id": "102", "label": "Супер Лента Тест 2", "address": "Тест 2", "type": "super"},
-            ]
-
         def set_location(self, **kw):
             pass
 
     bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _LN()}, api=api)
     bot.profile(1)["address"] = "Москва, Тверская 1"
-    bot.profile(1)["lenta_lat"] = 55.75
-    bot.profile(1)["lenta_lon"] = 37.61
-    bot.show_lenta_hubs(1)
-    assert any("Гипер Лента" in str(rm) for _, _, rm in api.sent if rm)
+    # Lenta delivery screen shows address + format buttons (no concrete store picker)
+    bot.show_address(1)
+    kb = api.sent[-1][2] if api.sent else api.edited[-1][2]
+    cbs = [b["callback_data"] for row in kb["inline_keyboard"] for b in row]
+    assert "lenta_fmt:hyper" in cbs and "lenta_fmt:super" in cbs
+    assert not any(cb.startswith("addr:pick_lenta") for cb in cbs)
+    bot.handle_callback({"id": "c1", "data": "lenta_fmt:hyper", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["lenta_format"] == "hyper"
+    assert "lenta_store_id" not in bot.profile(1)
 
     # _oauth_accept_code with full redirect URL missing state -> error text
     msg = bot._oauth_accept_code(1, "https://157-228-141-19.nip.io/callback?code=abc&state=bad")
@@ -654,22 +653,24 @@ def test_bot_run_purchase_mode_b_multi_store_exclusion_and_missing():
     assert any("₽ —" in t for _, t, _ in api.sent)
 
 
-def test_bot_handle_setup_address_triggers_hub_selection(monkeypatch):
+def test_bot_handle_setup_address_saves_and_shows_format(monkeypatch):
     api = _FakeAPI()
 
     class _LN:
         id = "lenta"
         name = "Лента"
 
-        def resolve_hubs(self, lat, lon, limit=5):
-            return [{"store_id": "77", "label": "Супер Лента Арбат", "address": "Арбат", "type": "super"}]
+        def set_location(self, **kw):
+            pass
 
     monkeypatch.setattr("grocery.bot.geocode_address", lambda addr: (55.75, 37.60))
     bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _LN()}, api=api)
     bot.setup_state[1] = {"step": "input:address", "menu_msg": 10}
     bot.handle_setup_step(1, {"message_id": 99}, "Москва, Арбат 10")
     assert bot.profile(1)["address"] == "Москва, Арбат 10"
-    assert bot.profile(1)["lenta_lat"] == 55.75
+    # No concrete store is chosen; the screen offers Гипер/Супер format
+    assert "lenta_store_id" not in bot.profile(1)
+    assert any("Формат магазина" in t for _, t, _ in api.sent) or any("Формат магазина" in (e[2] if len(e) > 2 else "") for e in api.edited)
 
 
 def test_llm_chat_success_logs_audit_record(tmp_path, monkeypatch):
@@ -769,9 +770,9 @@ def test_bot_callbacks_lenta_hub_and_auth_and_choose():
 
     vv, ln = _P("vkusvill", "ВкусВилл"), _P("lenta", "Лента")
     bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api)
-    bot.pending[1] = {"kind": "lenta_hubs", "hubs": {"101": {"store_id": "101", "label": "Гипер Лента 1", "address": "1"}}}
-    bot.handle_callback({"id": "c1", "data": "lenta_hub:101", "message": {"chat": {"id": 1}, "message_id": 10}})
-    assert str(bot.profile(1)["lenta_store_id"]) == "101"
+    bot.handle_callback({"id": "c1", "data": "lenta_fmt:super", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["lenta_format"] == "super"
+    assert "lenta_store_id" not in bot.profile(1)
 
     bot.pending[1] = {"kind": "choose", "trigger": "command", "picks": {"lenta": [{"id": "1", "q": 1, "name": "Сыр", "price": 100}]}, "totals": {"lenta": 100}, "mode": "A", "S": 100, "missing": {}}
     bot.handle_callback({"id": "c2", "data": "choose:lenta", "message": {"chat": {"id": 1}, "message_id": 10}})
@@ -835,12 +836,12 @@ def test_bot_menu_text_and_pagination_and_search_pool_edges():
             return []
     res = bot._search_pool(_PagedProv(), "а", pool=50)
     assert len(res) == 2
-    # show_lenta_hubs when geocoder returns None
+    # address screen works even without coordinates / geocoder
     bot.profile(1)["address"] = "Неизвестный адрес"
     bot.profile(1).pop("lenta_lat", None)
     bot.profile(1).pop("lenta_lon", None)
-    bot.providers["lenta"] = type("L", (), {"id": "lenta", "name": "Лента", "resolve_hubs": lambda *a, **k: []})()
-    bot.show_lenta_hubs(1)
+    bot.show_address(1)
+    assert any("Лента — доставка" in t for _, t, _ in api.sent) or any("Лента — доставка" in (e[2] or "") for e in api.edited)
 
 
 def test_bot_preflight_review_empty_and_no_change():

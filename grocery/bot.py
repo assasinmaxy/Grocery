@@ -407,7 +407,7 @@ class GroceryBot:
             "- «Манифест предпочтений» — просмотр, добавление и удаление приоритетных и запрещённых продуктов.\n"
             "- «Очистить список продуктов» удаляет только накопленные пожелания; настройки и аккаунты сохраняются.\n\n"
             "Раздел «Настройки»:\n"
-            "- Настройки магазинов — включить/выключить магазины, аккаунт ВкусВилла (ключи и вход) и выбор магазина Ленты (адрес доставки и ближайший магазин).\n"
+            "- Настройки магазинов — включить/выключить магазины, аккаунт ВкусВилла (ключи и вход) и доставка Ленты (адрес и формат: Гипер или Супер Лента).\n"
             "- Приоритет магазинов — выбрать основной магазин.\n"
 
             "- Порог разделения корзин — сумма, выше которой заказ может делиться между магазинами.\n"
@@ -469,20 +469,20 @@ class GroceryBot:
         p = self.profile(chat_id)
         vv_on = "включён" if "vkusvill" in p.get("stores", []) else "выключен"
         vv_acc = "вход выполнен" if self.oauth.is_authorized(chat_id) else "вход не выполнен"
-        hub = p.get("lenta_hub_name") or "не выбран"
+        fmt = (p.get("lenta_format") or "super").lower()
+        fmt_label = "Гипер Лента" if fmt == "hyper" else "Супер Лента"
         addr = p.get("address") or "не задан"
         rows = []
         for s in self.providers:
             rows.append([{"text": f"{'[x]' if s in p['stores'] else '[ ]'} {self.providers[s].name}",
                           "callback_data": f"store:{s}"}])
         rows.append([{"text": "ВкусВилл: аккаунт", "callback_data": "menu:shop_vv"}])
-        rows.append([{"text": "Лента: магазин по адресу", "callback_data": "menu:shop_lenta"}])
+        rows.append([{"text": "Лента: адрес и формат доставки", "callback_data": "menu:shop_lenta"}])
         rows.append(self._back_row("menu:settings"))
         text = (
             "Настройки магазинов\n"
             f"ВкусВилл: {vv_on}, {vv_acc}\n"
-            f"Лента: магазин — {hub}\n"
-            f"Адрес доставки: {addr}"
+            f"Лента: {fmt_label}, адрес — {addr}"
         )
         return self._render(chat_id, text, {"inline_keyboard": rows}, edit_message_id)
 
@@ -657,105 +657,20 @@ class GroceryBot:
     def show_address(self, chat_id: int, edit_message_id: int | None = None):
         p = self.profile(chat_id)
         cur = p.get("address") or "не задан"
-        hub_name = p.get("lenta_hub_name") or "не выбран (центр Москвы по умолчанию)"
+        fmt = (p.get("lenta_format") or "super").lower()
+        fmt_label = "Гипер Лента" if fmt == "hyper" else "Супер Лента"
         rows = [
-            [{"text": "Ввести адрес", "callback_data": "ask:address"}],
-            [{"text": "Выбрать магазин Ленты", "callback_data": "addr:pick_lenta"}],
-            [{"text": "Найти магазин по адресу/коду", "callback_data": "ask:lenta_store"}],
+            [{"text": "Ввести адрес доставки", "callback_data": "ask:address"}],
+            [{"text": f"{'[x]' if fmt == 'hyper' else '[ ]'} Гипер Лента", "callback_data": "lenta_fmt:hyper"},
+             {"text": f"{'[x]' if fmt == 'super' else '[ ]'} Супер Лента", "callback_data": "lenta_fmt:super"}],
             self._back_row("menu:shops"),
         ]
         return self._render(
             chat_id,
-            f"Лента — магазин по адресу\n"
+            f"Лента — доставка\n"
             f"Адрес доставки: {cur}\n"
-            f"Магазин Ленты: {hub_name}",
-            {"inline_keyboard": rows},
-            edit_message_id,
-        )
-
-    def _find_lenta_store(self, chat_id: int, query: str, edit_message_id: int | None = None):
-        """Find Lenta store by address / TK code / name and offer to pick it."""
-        prov = self.providers.get("lenta")
-        if not prov or not hasattr(prov, "find_stores"):
-            return self.show_info(chat_id, "Поиск магазина Ленты недоступен.", edit_message_id=edit_message_id, back="menu:shop_lenta")
-        city = infer_city(query)
-        try:
-            found = prov.find_stores(query, city="" if len(query) < 3 else city)
-        except Exception:
-            found = []
-        if not found:
-            try:
-                found = prov.find_stores(query, city="")
-            except Exception:
-                found = []
-        hubs = []
-        for it in found[:20]:
-            h = prov.store_from_list_item(it) if hasattr(prov, "store_from_list_item") else None
-            if h:
-                hubs.append(h)
-        if not hubs:
-            return self.show_info(
-                chat_id,
-                f"По запросу «{query}» магазины Ленты не найдены. Уточните адрес или код ТК.",
-                edit_message_id=edit_message_id,
-                back="menu:shop_lenta",
-            )
-        self.pending[chat_id] = {"kind": "lenta_hubs", "hubs": {str(h["store_id"]): h for h in hubs}}
-        rows = [[{"text": h["label"][:64], "callback_data": f"lenta_hub:{h['store_id']}"}] for h in hubs]
-        rows.append(self._back_row("menu:shop_lenta"))
-        return self._render(
-            chat_id,
-            f"Найденные магазины Ленты по запросу «{query}»:\nВыберите подходящий:",
-            {"inline_keyboard": rows},
-            edit_message_id,
-        )
-
-    def show_lenta_hubs(self, chat_id: int, edit_message_id: int | None = None):
-        p = self.profile(chat_id)
-        address = (p.get("address") or "").strip()
-        prov = self.providers.get("lenta")
-        if not prov or not hasattr(prov, "resolve_hubs"):
-            return self.show_info(chat_id, "Выбор магазина Ленты недоступен.", edit_message_id=edit_message_id, back="menu:shop_lenta")
-        lat, lon = p.get("lenta_lat"), p.get("lenta_lon")
-        if lat is None or lon is None:
-            if not address:
-                return self.show_info(chat_id, "Сначала введите адрес доставки.", edit_message_id=edit_message_id, back="menu:shop_lenta")
-            coords = geocode_address(address)
-            if not coords:
-                return self.show_info(
-                    chat_id,
-                    "Не удалось определить координаты по этому адресу. Уточните адрес (город, улица, дом).",
-                    edit_message_id=edit_message_id,
-                    back="menu:shop_lenta",
-                )
-            lat, lon = coords
-            p["lenta_lat"], p["lenta_lon"] = lat, lon
-            self.save_profile(chat_id, p)
-        try:
-            city = infer_city(address)
-            try:
-                hubs = prov.resolve_hubs(lat, lon, limit=20, city=city)
-            except TypeError:
-                hubs = prov.resolve_hubs(lat, lon, limit=20)
-        except Exception:
-            hubs = []
-        if not hubs:
-            return self.show_info(
-                chat_id,
-                "Не удалось найти ближайшие магазины Ленты по этому адресу.",
-                edit_message_id=edit_message_id,
-                back="menu:address",
-            )
-        self.pending[chat_id] = {"kind": "lenta_hubs", "hubs": {str(h["store_id"]): h for h in hubs}}
-        rows = [
-            [{"text": f"{h['label'][:52]} — {int(h['distance']) // 1000} км" if isinstance(h.get("distance"), (int, float)) else h['label'][:64],
-              "callback_data": f"lenta_hub:{h['store_id']}"}]
-            for h in hubs
-        ]
-        rows.append(self._back_row("menu:shop_lenta"))
-        return self._render(
-            chat_id,
-            f"Ближайшие магазины Ленты для адреса «{address or 'координаты чата'}».\nВыберите подходящий:",
+            f"Формат магазина: {fmt_label}\n"
+            "Конкретный магазин Лента выбирает сама при оформлении.",
             {"inline_keyboard": rows},
             edit_message_id,
         )
@@ -908,18 +823,14 @@ class GroceryBot:
             self.save_profile(chat_id, p)
             self.show_manifest(chat_id, mid)
             return
-        if data == "addr:pick_lenta":
-            self.show_lenta_hubs(chat_id, edit_message_id=mid)
-            return
-        if data.startswith("lenta_hub:"):
-            sid = data.split(":", 1)[1]
-            pend = self.pending.get(chat_id) or {}
-            hub = (pend.get("hubs") or {}).get(sid) if pend.get("kind") == "lenta_hubs" else None
+        if data.startswith("lenta_fmt:"):
+            fmt = data.split(":", 1)[1].strip().lower()
+            if fmt not in ("hyper", "super"):
+                fmt = "super"
             p = self.profile(chat_id)
-            p["lenta_store_id"] = int(sid)
-            if hub:
-                p["lenta_hub_name"] = hub.get("label")
-            self.pending.pop(chat_id, None)
+            p["lenta_format"] = fmt
+            p.pop("lenta_store_id", None)
+            p.pop("lenta_hub_name", None)
             self.save_profile(chat_id, p)
             self.show_address(chat_id, edit_message_id=mid)
             return
@@ -978,7 +889,6 @@ class GroceryBot:
         self._cleanup_setup(chat_id)
         prompts = {
             "address": ("Пришлите адрес доставки отдельным сообщением (например: Москва, ул. Ленина, 1).", "menu:shop_lenta"),
-            "lenta_store": ("Пришлите адрес, код ТК или название магазина Ленты (например: Дмитровское 116Д или ТК293).", "menu:shop_lenta"),
             "threshold": ("Пришлите порог разделения на несколько корзин в рублях отдельным сообщением (например: 3500).", "menu:threshold"),
             "diff": ("Пришлите разницу сумм для разделения корзин в рублях отдельным сообщением (например: 300).", "menu:diff"),
             "schedule": ("Пришлите дни и время отдельным сообщением (например: wed,sat 15:00).", "menu:triggers"),
@@ -1005,11 +915,10 @@ class GroceryBot:
             p.pop("lenta_lon", None)
             p.pop("lenta_store_id", None)
             p.pop("lenta_hub_name", None)
+            coords = geocode_address(arg)
+            if coords:
+                p["lenta_lat"], p["lenta_lon"] = coords
             self.save_profile(chat_id, p)
-            prov = self.providers.get("lenta")
-            if prov and hasattr(prov, "resolve_hubs"):
-                self.show_lenta_hubs(chat_id)
-                return
         self.show_address(chat_id)
 
     def cmd_set_number(self, chat_id: int, key: str, arg: str, label: str):
@@ -1207,20 +1116,17 @@ class GroceryBot:
             menu_mid = st.get("menu_msg")
             self.setup_state.pop(chat_id, None)
             p = self.profile(chat_id)
-            if kind == "lenta_store":
-                self._find_lenta_store(chat_id, value, menu_mid)
-            elif kind == "address":
+            if kind == "address":
                 p["address"] = value
                 p.pop("lenta_lat", None)
                 p.pop("lenta_lon", None)
                 p.pop("lenta_store_id", None)
                 p.pop("lenta_hub_name", None)
+                coords = geocode_address(value)
+                if coords:
+                    p["lenta_lat"], p["lenta_lon"] = coords
                 self.save_profile(chat_id, p)
-                prov = self.providers.get("lenta")
-                if prov and hasattr(prov, "resolve_hubs"):
-                    self.show_lenta_hubs(chat_id, edit_message_id=menu_mid)
-                else:
-                    self.show_address(chat_id, edit_message_id=menu_mid)
+                self.show_address(chat_id, edit_message_id=menu_mid)
             elif kind == "threshold":
                 try:
                     p["switch_threshold"] = float(value.replace(",", "."))
@@ -1408,11 +1314,19 @@ class GroceryBot:
         lenta = self.providers.get("lenta")
         if lenta and hasattr(lenta, "set_location"):
             p = self.profile(chat_id)
-            lenta.set_location(
-                store_id=p.get("lenta_store_id"),
-                latitude=p.get("lenta_lat"),
-                longitude=p.get("lenta_lon"),
-            )
+            lat, lon = p.get("lenta_lat"), p.get("lenta_lon")
+            fmt = (p.get("lenta_format") or "super").lower()
+            store_id = p.get("lenta_store_id")
+            # No manual store pick anymore: resolve the nearest store of the chosen
+            # format for the delivery address (Lenta decides the actual store itself).
+            if store_id is None and lat is not None and lon is not None and hasattr(lenta, "nearest_store"):
+                try:
+                    hub = lenta.nearest_store(lat, lon, fmt=fmt, city=infer_city(p.get("address") or ""))
+                    if hub:
+                        store_id = hub.get("store_id")
+                except Exception:
+                    traceback.print_exc()
+            lenta.set_location(store_id=store_id, latitude=lat, longitude=lon)
 
     def _update_progress(self, chat_id: int, progress_mid: Optional[int], text: str) -> Optional[int]:
         """Update a single transient progress message (no LLM)."""
@@ -2240,11 +2154,14 @@ class GroceryBot:
                 smart = wrap_store_link(sid, url)
                 lines.append(_html.escape(f"{self.providers[sid].name}: {t:.0f} ₽ — {smart}"))
                 if sid == "lenta":
-                    hub = (self.profile(chat_id).get("lenta_hub_name") or "").strip()
-                    if hub:
-                        lines.append(_html.escape(f"Магазин: {hub} — выберите его на сайте (ссылка не помнит магазин)."))
+                    prof = self.profile(chat_id)
+                    fmt = (prof.get("lenta_format") or "super").lower()
+                    fmt_label = "Гипер Лента" if fmt == "hyper" else "Супер Лента"
+                    addr = (prof.get("address") or "").strip()
+                    if addr:
+                        lines.append(_html.escape(f"Доставка: {fmt_label}, {addr}."))
                     else:
-                        lines.append(_html.escape("Магазин Ленты не выбран — укажите его в Настройках, чтобы корзина совпадала по наличию."))
+                        lines.append(_html.escape("Адрес доставки не задан — укажите его в Настройках."))
         if w_list:
             if lines:
                 lines.append("")

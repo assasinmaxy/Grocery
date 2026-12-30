@@ -246,6 +246,51 @@ class LentaProvider(StoreProvider):
             "label": format_hub_label({"format": fmt, "address": addr}),
         }
 
+    def nearest_store(self, latitude: float, longitude: float, fmt: str = "",
+                      city: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Pick the nearest Lenta store (optionally of the given format) by coordinates.
+
+        Lenta itself decides which store ships the order, so the bot only needs a
+        format (``hyper`` / ``super``) and the delivery point, not a concrete shop.
+        """
+        want = (fmt or "").strip().lower()
+        hubs: List[Dict[str, Any]] = []
+        if want in ("hyper", "super"):
+            type_name = "hypermarket" if want == "hyper" else "supermarket"
+            city_name = (city or "Москва").strip() or "Москва"
+            rows = self._list_stores_by_type(city_name, type_name, max_pages=15 if want == "super" else 10)
+            scored = []
+            for it in rows:
+                try:
+                    d = haversine_m(float(latitude), float(longitude), float(it["latitude"]), float(it["longitude"]))
+                except Exception:
+                    continue
+                scored.append((d, it))
+            scored.sort(key=lambda t: t[0])
+            for d, it in scored:
+                code = str(it.get("id") or "")
+                if not code:
+                    continue
+                sid = self._resolve_store_id(code, want)
+                if sid is None:
+                    continue
+                addr = (it.get("address") or "").strip()
+                return {
+                    "store_id": int(sid),
+                    "format": want,
+                    "address": addr,
+                    "distance": round(d),
+                    "label": format_hub_label({"format": want, "address": addr}),
+                }
+        try:
+            all_hubs = self.resolve_hubs(latitude, longitude, limit=5, city=city)
+            food = [h for h in all_hubs if (h.get("format") or "") in ("super", "hyper")]
+            if food:
+                return food[0]
+        except Exception:
+            pass
+        return None
+
     def resolve_hubs(self, latitude: float, longitude: float, limit: int = 20,
                      city: Optional[str] = None, super_limit: int = 20, hyper_limit: int = 20) -> List[Dict[str, Any]]:
         """Return the nearest Lenta stores of any food format sorted by distance.

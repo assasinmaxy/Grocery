@@ -278,20 +278,20 @@ def test_lenta_hub_selection_from_address(monkeypatch):
     assert hubs[0]["store_id"] == 2 and hubs[0]["label"].startswith("Супер Лента")
     assert all(h["format"] != "alco" for h in hubs)
 
-    # bot flow: enter address -> shows 5 hub buttons -> click hub -> saved & applied
+    # bot flow: enter address -> only address + format buttons (no concrete store pick)
     api = FakeAPI()
     vv = SeqProvider("vkusvill", "ВкусВилл", {})
     bot = GroceryBot(token="x", db_path=":memory:", api=api, providers={"vkusvill": vv, "lenta": ln})
     monkeypatch.setattr("grocery.bot.geocode_address", lambda addr: (55.75, 37.61))
     bot.cmd_address(1, "Москва, Тверская 1")
     kb = api.markups[-1]
-    hub_btns = [b for row in kb["inline_keyboard"] for b in row if b["callback_data"].startswith("lenta_hub:")]
-    assert len(hub_btns) == 6
-    bot.handle_callback({"id": "h", "data": "lenta_hub:3", "message": {"chat": {"id": 1}, "message_id": 10}})
-    assert bot.profile(1)["lenta_store_id"] == 3
-    assert "Гипер Лента" in bot.profile(1)["lenta_hub_name"]
-    bot._apply_chat_token(1)
-    assert ln.store_id == 3
+    btns = [b["callback_data"] for row in kb["inline_keyboard"] for b in row]
+    assert "ask:address" in btns
+    assert "lenta_fmt:hyper" in btns and "lenta_fmt:super" in btns
+    assert not any(b.startswith("lenta_hub:") for b in btns)
+    bot.handle_callback({"id": "h", "data": "lenta_fmt:hyper", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["lenta_format"] == "hyper"
+    assert "lenta_store_id" not in bot.profile(1)
 
 
 def test_help_is_menu_manual():

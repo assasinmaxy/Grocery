@@ -580,9 +580,13 @@ def test_unified_store_settings_navigation():
 
     bot.handle_callback({"id": "c3", "data": "menu:shop_lenta", "message": {"chat": {"id": 1}, "message_id": 10}})
     lenta_text = api.edited[-1][1]
-    assert "Лента — магазин по адресу" in lenta_text and "Магазин Ленты:" in lenta_text
+    assert "Лента — доставка" in lenta_text and "Адрес доставки:" in lenta_text
+    assert "Формат магазина:" in lenta_text
     lenta_cbs = [b["callback_data"] for row in api.edited[-1][2]["inline_keyboard"] for b in row]
-    assert "ask:address" in lenta_cbs and "addr:pick_lenta" in lenta_cbs and "menu:shops" in lenta_cbs
+    assert "ask:address" in lenta_cbs and "lenta_fmt:hyper" in lenta_cbs and "lenta_fmt:super" in lenta_cbs
+    assert "menu:shops" in lenta_cbs
+    # нет выбора конкретного магазина
+    assert not any(cb.startswith("addr:pick_lenta") for cb in lenta_cbs)
 
 
 def test_reminder_two_hours_before_scheduled_purchase():
@@ -710,7 +714,7 @@ def test_lenta_find_stores_by_tk_and_address(monkeypatch):
     assert lp.find_stores("  ") == []
 
 
-def test_send_run_prints_selected_lenta_store_hint():
+def test_send_run_prints_lenta_delivery_format_and_address():
     from grocery.bot import GroceryBot
 
     class _P:
@@ -718,33 +722,38 @@ def test_send_run_prints_selected_lenta_store_hint():
 
     api = _MiniAPI()
     bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _P()}, api=api)
-    bot.profile(1)["lenta_hub_name"] = "Гипер Лента Дмитровское ш., 116Д"
+    bot.profile(1)["lenta_format"] = "hyper"
+    bot.profile(1)["address"] = "Москва, Ильменский проезд 14к3"
     bot.send_run(1, [("lenta", "https://lenta.com/basket/?share_id=1", 1500.0)], [], "A", 1500.0, "command")
     text = api.sent[-1][1]
-    assert "Магазин: Гипер Лента Дмитровское ш., 116Д" in text
-    assert "выберите его на сайте" in text
+    assert "Доставка: Гипер Лента, Москва, Ильменский проезд 14к3." in text
+    # no concrete store is mentioned anymore
+    assert "Магазин:" not in text
 
     api2 = _MiniAPI()
     bot2 = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _P()}, api=api2)
     bot2.send_run(1, [("lenta", "https://lenta.com/basket/?share_id=1", 1500.0)], [], "A", 1500.0, "command")
-    assert "Магазин Ленты не выбран" in api2.sent[-1][1]
+    assert "Адрес доставки не задан" in api2.sent[-1][1]
 
 
-def test_find_lenta_store_flow_asks_and_shows_results():
-    from grocery.bot import GroceryBot
+def test_lenta_nearest_store_by_format(monkeypatch):
+    """With no manual store pick, bot resolves nearest store of the chosen format."""
+    from grocery.stores.lenta import LentaProvider
+    lp = LentaProvider()
 
-    class _Prov:
-        id = "lenta"
-        name = "Лента"
+    class FakeClient:
+        def call_tool(self, name, args):
+            if name == "storefront_stores_list":
+                q = (args.get("query") or "").lower()
+                if "supermarket" in q:
+                    return {"data": {"total": 2, "items": [
+                        {"id": "0010", "type": "supermarket", "address": "ул. Супер", "latitude": 55.75, "longitude": 37.61},
+                    ]}}
+                return {"data": {"total": 0, "items": []}}
+            if name == "storefront_resolve_store":
+                return {"data": {"hubs": [{"storeId": 10, "format": "super", "address": "ул. Супер", "distance": 0}]}}
+            return {"data": {}}
 
-        def find_stores(self, query, city=""):
-            return [{"id": "0293", "address": "ш. Дмитровское., д.116Д", "city": "Москва", "type": "hypermarket"}]
-
-        def store_from_list_item(self, it):
-            return {"store_id": 293, "format": "hyper", "address": "Москва, Дмитровское ш., 116Д",
-                    "distance": None, "label": "Гипер Лента Дмитровское ш., 116Д"}
-
-    api = _MiniAPI()
-    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _Prov()}, api=api)
-    bot._find_lenta_store(1, "ТК293")
-    assert any("Найденные магазины Ленты" in t for _, t in api.sent), api.sent
+    lp.client = FakeClient()
+    hub = lp.nearest_store(55.75, 37.61, fmt="super", city="Москва")
+    assert hub is not None and hub["store_id"] == 10 and hub["format"] == "super"
