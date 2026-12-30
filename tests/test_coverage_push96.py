@@ -1325,3 +1325,25 @@ def test_llm_parse_preserves_raw_text_and_quantity():
     assert by_name["Картофель"].weight == 3.0
     assert by_name["Молоко северная долина"].text == "Молоко 10 пачек северная долина"
     assert by_name["Молоко северная долина"].qty == 10.0
+
+
+def test_reset_deletes_user_messages_of_all_authors_in_buffer():
+    from grocery.bot import GroceryBot
+
+    api = _ProbeAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    bot.state.set_profile_ref(1, 500, "f500")
+    bot.state.add_profile_doc(1, 500, "f500")
+    # buffer messages from two different authors, ids never registered in msg_ids
+    bot.state.save_message(1, 112, "alice", "Сыр пармезан")
+    bot.state.save_message(1, 342, "bob", "Стиральный порошок")
+    bot.state.save_message(1, 900000, "u", "Сыр пармезан")  # synthetic, not a real chat message
+    bot.state.add_msg_id(1, 600)
+
+    bot.handle_callback({"id": "c2", "data": "reset:confirm", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert 112 in api.deleted
+    assert 342 in api.deleted
+    assert 600 in api.deleted
+    assert 500 not in api.deleted
+    assert 900000 not in api.deleted
+    assert bot.state.get_messages(1) == []

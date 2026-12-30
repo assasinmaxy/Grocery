@@ -173,6 +173,13 @@ class State:
         self.conn.execute("DELETE FROM msg_ids WHERE chat_id=?", (chat_id,))
         self.conn.commit()
 
+    def get_user_message_ids(self, chat_id: int) -> List[int]:
+        """Real (non-synthetic) chat message ids stored in the wish buffer, for all authors."""
+        rows = self.conn.execute(
+            "SELECT message_id FROM messages WHERE chat_id=? AND message_id>0 AND message_id<900000 ORDER BY ts",
+            (chat_id,)).fetchall()
+        return [r[0] for r in rows]
+
     def chat_ids(self):
         rows = self.conn.execute("SELECT DISTINCT chat_id FROM messages UNION SELECT DISTINCT chat_id FROM runs").fetchall()
         return [r[0] for r in rows]

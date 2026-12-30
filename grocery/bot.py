@@ -1000,10 +1000,14 @@ class GroceryBot:
             prof_pid = self.profile(chat_id).get("profile_message_id")
             if prof_pid:
                 keep.add(int(prof_pid))
-            # delete every tracked message (bot + user) except the profile file
+            # delete every tracked message (bot + user, all authors) except the profile file
+            todo = list(self.state.get_msg_ids(chat_id))
+            for m_id in self.state.get_user_message_ids(chat_id):
+                if m_id not in todo:
+                    todo.append(m_id)
             deleted = 0
-            for m_id in self.state.get_msg_ids(chat_id):
-                if m_id in keep:
+            for m_id in todo:
+                if not m_id or m_id in keep or int(m_id) >= 900000:
                     continue
                 self._delete_message(chat_id, m_id)
                 deleted += 1
