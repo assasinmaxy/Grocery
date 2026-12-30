@@ -111,6 +111,8 @@ a.btn.sec{{background:#eee;color:#111}}
   var opened = false;
   function goSite(){{ if(!opened){{ opened = true; window.location.replace(target); }} }}
   if (isAndroid && intent) {{
+    var ab = document.getElementById("appbtn");
+    if (ab) {{ ab.href = intent; }}
     try {{ window.location.href = intent; }} catch (e) {{}}
     setTimeout(goSite, 1500);
     return;
