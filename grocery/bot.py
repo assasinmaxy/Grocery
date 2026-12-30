@@ -1510,7 +1510,8 @@ class GroceryBot:
                     chosen_idx = int(idx_val)
                 best = cands[chosen_idx]
                 price = best.get("price") or 0
-                q = compute_order_qty(w_obj, best)
+                best_w = self._with_lenta_weight(sid, best)
+                q = compute_order_qty(w_obj, best_w)
                 item_rec = {
                     "id": best["id"], "q": q, "name": best.get("name"), "price": price,
                     "url": best.get("url"), "image": best.get("image") or "",
@@ -1698,11 +1699,14 @@ class GroceryBot:
                                 it["tier"] = 3
 
         # Lenta: the website may pick a different nearby hub of the same format, so an item
-        # must be in stock in ALL candidate hubs. Otherwise swap to an available alternative.
+        # must be in stock in ALL candidate hubs. Otherwise pick a semantically valid
+        # alternative (LLM-verified when available), never a blind "same noun" swap.
         lenta_prov = self.providers.get("lenta")
         if lenta_prov is not None and "lenta" in picks and hasattr(lenta_prov, "worst_stock"):
             cands_ids = getattr(lenta_prov, "candidate_store_ids", None) or []
             if len(cands_ids) > 1:
+                from .ranking import (query_parts as _qparts, tokenize as _tok,
+                                      _matches_any as _m_any, _first_match_pos as _fmp)
                 self._update_progress(chat_id, progress_mid, "Сборка корзины: проверка остатков по ближайшим магазинам...")
                 dropped_keys = set()
                 hub_notes: List[str] = []
@@ -1719,14 +1723,15 @@ class GroceryBot:
                         "candidates": lenta_prov.stock_across_candidates(it.get("id")),
                     }, chat_id=chat_id)
                     w_match = next((w for w in wishes if self._wish_key(w) == it.get("key")), None)
-                    # The expanded query may be too narrow (1 hit); fall back to the original
-                    # wish text and then to its head word to find a replacement in stock everywhere.
-                    queries = []
-                    for q_try in (it.get("wish_text"), it.get("wish_name"), (it.get("wish_name") or "").split()[0] if it.get("wish_name") else ""):
+                    wish_text = (w_match.text or w_match.name) if w_match else (it.get("wish_text") or it.get("wish_name") or "")
+                    # Gather alternatives with progressively shorter queries.
+                    queries: List[str] = []
+                    for q_try in (it.get("wish_text"), it.get("wish_name"), wish_text,
+                                  (wish_text.split()[0] if wish_text else "")):
                         q_try = (q_try or "").strip()
                         if q_try and q_try not in queries:
                             queries.append(q_try)
-                    cands_all = []
+                    cands_all: List[dict] = []
                     seen_ids = set()
                     for q_try in queries:
                         try:
@@ -1739,44 +1744,87 @@ class GroceryBot:
                                 continue
                             seen_ids.add(cid)
                             cands_all.append(c)
-                        if len(cands_all) > 1:
+                        if len(cands_all) >= 10:
                             break
-                    best_alt = None
+                    # Keep only candidates in stock in every candidate hub.
+                    in_stock: List[dict] = []
                     for c in cands_all:
                         if c.get("id") == it.get("id"):
                             continue
-                        # Same kind of product only: the head noun must match and the
-                        # candidate must not be a conflicting category (e.g. майонез for
-                        # "острый соус", сладкий сироп for "мандарины").
-                        if w_match:
-                            from .ranking import (query_parts as _qparts, tokenize as _tok,
-                                                  _matches_any as _m_any)
-                            _head, _mod = _qparts(w_match.text or w_match.name)
-                            c_toks = _tok(c.get("name") or "")
-                            if _head and not _m_any(_head, c_toks):
-                                continue
-                            # The product noun must be near the start: "Мандарины" must not
-                            # become "Средство моющее ... Мандарин".
-                            if _head and c_toks:
-                                from .ranking import _first_match_pos as _fmp
-                                pos = _fmp(_head, c_toks)
-                                if pos is None or pos > 3:
-                                    continue
-                            w_low = (w_match.text or w_match.name).lower()
-                            c_low = (c.get("name") or "").lower()
-                            bad_words = ("майонез", "кетчуп", "сгущ", "сироп", "варень", "джем", "конфет", "шоколад")
-                            if any(bw in c_low for bw in bad_words) and not any(bw in w_low for bw in bad_words):
-                                continue
-                            rel, bt = rank_candidates(w_match, [c], p.get("manifest") or [])
-                            if not rel or bt >= 3:
-                                continue
                         try:
                             if lenta_prov.worst_stock(c.get("id")) == 0:
                                 continue
                         except Exception:
                             pass
-                        best_alt = c
-                        break
+                        in_stock.append(c)
+                    # Prefer packages matching the requested weight (3 кг -> 3 кг pack, not 5 кг)
+                    wish_kg = None
+                    if w_match is not None and getattr(w_match, "weight", None):
+                        try:
+                            wish_kg = float(w_match.weight)
+                        except Exception:
+                            wish_kg = None
+                    if wish_kg:
+                        weighted = []
+                        for c in in_stock[:12]:
+                            wg = c.get("weight_grams")
+                            if wg is None:
+                                try:
+                                    wg = lenta_prov.package_weight_grams(c.get("id"))
+                                except Exception:
+                                    wg = None
+                            if wg:
+                                c2 = {**c, "weight_grams": wg}
+                                weighted.append((abs(float(wg) / 1000.0 - wish_kg), c2))
+                            else:
+                                weighted.append((99.0, c))
+                        weighted.sort(key=lambda t: t[0])
+                        in_stock = [c for _d, c in weighted]
+                    # Cheap structural prefilter (head noun present) before asking the LLM.
+                    pref: List[dict] = []
+                    if w_match:
+                        head, _mod = _qparts(wish_text or w_match.name)
+                        for c in in_stock:
+                            c_toks = _tok(c.get("name") or "")
+                            if head and not _m_any(head, c_toks):
+                                continue
+                            if head and c_toks:
+                                pos = _fmp(head, c_toks)
+                                if pos is None or pos > 3:
+                                    continue
+                            pref.append(c)
+                    else:
+                        pref = list(in_stock)
+                    best_alt = None
+                    if pref and self.llm and hasattr(self.llm, "choose_candidates_batch"):
+                        try:
+                            self.llm_calls += 1
+                            pick_map = self.llm.choose_candidates_batch([{
+                                "key": it.get("key") or "k",
+                                "wish": wish_text,
+                                "store": "lenta",
+                                "candidates": [{"name": c.get("name"), "price": c.get("price")} for c in pref[:12]],
+                            }]) or {}
+                            ch = pick_map.get(it.get("key") or "k")
+                            if isinstance(ch, dict) and ch.get("index") is not None and ch.get("match_pct", 0) >= 60:
+                                best_alt = pref[int(ch["index"])]
+                            self.audit.log("lenta_hub_llm_swap", {
+                                "wish": wish_text, "choice": ch if isinstance(ch, dict) else ch,
+                                "picked": best_alt.get("name") if best_alt else None,
+                            }, chat_id=chat_id)
+                        except Exception:
+                            traceback.print_exc()
+                    elif pref:
+                        # No LLM: require matching modifiers (e.g. "терияки", "в рассоле")
+                        wl = (wish_text or "").lower()
+                        mods = [t for t in _tok(wish_text) if len(t) >= 4 and t not in ("очень", "недорогой", "кусочками", "пачек")]
+                        best_alt = None
+                        for c in pref:
+                            cl = (c.get("name") or "").lower()
+                            if mods and sum(1 for mt in mods if _m_any(mt, _tok(cl))) / len(mods) < 0.5:
+                                continue
+                            best_alt = c
+                            break
                     if best_alt is not None:
                         price = best_alt.get("price") or 0
                         q_amt = compute_order_qty(w_match, best_alt) if w_match else it.get("q", 1)
@@ -2242,6 +2290,20 @@ class GroceryBot:
         if hint:
             out.append("Количество вопросов можно уменьшить в Настройках.")
         return out
+
+    def _with_lenta_weight(self, sid: str, cand: dict) -> dict:
+        """Attach package weight (grams) for Lenta weighted goods so quantity is computed right."""
+        if sid != "lenta":
+            return cand
+        prov = self.providers.get("lenta")
+        if prov is not None and hasattr(prov, "package_weight_grams") and cand.get("weight_grams") is None:
+            try:
+                wg = prov.package_weight_grams(cand.get("id"))
+                if wg:
+                    cand = {**cand, "weight_grams": wg}
+            except Exception:
+                pass
+        return cand
 
     @staticmethod
     def _question_allowed(level: str, qlevel: str) -> bool:

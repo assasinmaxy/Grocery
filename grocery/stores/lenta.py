@@ -15,21 +15,57 @@ FORMAT_LABELS = {
 }
 
 def geocode_address(address: str, timeout: float = 15.0) -> Optional[Tuple[float, float]]:
-    """Geocode a Russian street address via OpenStreetMap Nominatim."""
-    q = (address or "").strip()
-    if not q:
+    """Geocode a Russian street address via OpenStreetMap Nominatim.
+
+    Nominatim may return the *street* (class=highway) instead of the building for
+    address forms like "14 корпус 3", which puts the point hundreds of metres away.
+    So we ask for several hits, prefer an actual building/amenity result, and retry
+    with a compact building form ("14к3") when only a street came back.
+    """
+    import re as _re
+
+    def _query(q: str, limit: int = 5):
+        url = "https://nominatim.openstreetmap.org/search?" + urllib.parse.urlencode(
+            {"q": q, "format": "json", "limit": limit, "addressdetails": 1}
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "GroceryTelegramBot/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode()) or []
+        except Exception:
+            return []
+
+    def _pick(rows):
+        def rank(row):
+            cls = (row.get("class") or "").lower()
+            typ = (row.get("type") or "").lower()
+            if cls in ("building", "place") or typ in ("apartments", "house", "residential", "building"):
+                return 0
+            if cls == "amenity" or typ in ("cafe", "shop", "school", "kindergarten"):
+                return 1
+            if cls == "highway" or typ in ("tertiary", "secondary", "residential", "primary", "road", "footway"):
+                return 3
+            return 2
+        if not rows:
+            return None
+        best = min(rows, key=rank)
+        if rank(best) >= 3:
+            return None  # only a street was found — not precise enough
+        return float(best["lat"]), float(best["lon"])
+
+    raw = (address or "").strip()
+    if not raw:
         return None
-    url = "https://nominatim.openstreetmap.org/search?" + urllib.parse.urlencode(
-        {"q": q, "format": "json", "limit": 1}
-    )
-    req = urllib.request.Request(url, headers={"User-Agent": "GroceryTelegramBot/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            rows = json.loads(r.read().decode())
-        if rows:
-            return float(rows[0]["lat"]), float(rows[0]["lon"])
-    except Exception:
-        return None
+    variants = [raw]
+    # "14 корпус 3" / "14 корп. 3" -> "14к3" (compact form Nominatim understands)
+    compact = _re.sub(r"(\d+)\s*(?:корпус|корп\.?|к\.)\s*(\d+)", r"\1к\2", raw, flags=_re.I)
+    if compact != raw:
+        variants.insert(0, compact)
+    for q in variants:
+        rows = _query(q)
+        hit = _pick(rows)
+        if hit:
+            return hit
     return None
 
 def format_hub_label(hub: Dict[str, Any]) -> str:
@@ -516,6 +552,18 @@ class LentaProvider(StoreProvider):
                 "store": self.id,
             })
         return out
+
+    def package_weight_grams(self, item_id) -> Optional[float]:
+        """Weight of one package in grams (Lenta weighted goods price is per weightGrams)."""
+        try:
+            d = self.client.call_tool("storefront_product_details", {"id": int(item_id), "storeId": self.store_id} if self.store_id else {"id": int(item_id)})
+            it = (d.get("data") or {}).get("item") or {}
+            wg = it.get("weightGrams")
+            if isinstance(wg, (int, float)) and wg > 0:
+                return float(wg)
+        except Exception:
+            pass
+        return None
 
     def create_cart(self, items: List[Dict[str, Any]]) -> Dict[str, Any]:
         payload = [{"id": int(i["id"]), "quantity": float(i.get("quantity", i.get("q", 1)))} for i in items]

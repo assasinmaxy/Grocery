@@ -860,3 +860,35 @@ def test_lenta_run_swaps_item_missing_in_one_candidate_hub():
     bot.run_purchase(1, trigger="command")
     items = bot.last_cart[1]["items"]
     assert items and items[0]["name"] == "Картофель белый мытый, весовой"
+
+
+def test_geocode_prefers_building_over_street(monkeypatch):
+    from grocery.stores.lenta import geocode_address
+
+    street = {"lat": "55.8581505", "lon": "37.5470690", "class": "highway", "type": "tertiary"}
+    building = {"lat": "55.8606578", "lon": "37.5452889", "class": "building", "type": "apartments"}
+
+    def fake_urlopen(req, timeout=15):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        body = json.dumps([street, building] if "14" in url else [building]).encode()
+
+        class R:
+            def read(self): return body
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        return R()
+
+    monkeypatch.setattr("grocery.stores.lenta.urllib.request.urlopen", fake_urlopen)
+    # "14 корпус 3" is compacted to "14к3" and a building hit wins over the street
+    assert geocode_address("Москва, Ильменский проезд 14 корпус 3") == (55.8606578, 37.5452889)
+
+    # if only a street is returned, treat as unreliable (None) instead of a point 400 m away
+    def street_only(req, timeout=15):
+        class R:
+            def read(self): return json.dumps([street]).encode()
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        return R()
+
+    monkeypatch.setattr("grocery.stores.lenta.urllib.request.urlopen", street_only)
+    assert geocode_address("Москва, Несуществующая улица 999") is None

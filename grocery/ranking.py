@@ -285,6 +285,10 @@ def compute_order_qty(wish: Any, cand: Dict[str, Any]) -> int:
     w_weight = getattr(wish, "weight", None)
     if w_weight is None or w_qty > 1:
         return max(1, int(round(w_qty)))
+    # Lenta weighted products: price is per package of weightGrams grams
+    wg = cand.get("weight_grams") or cand.get("weightGrams")
+    if isinstance(wg, (int, float)) and wg > 0:
+        return max(1, int(round(float(w_weight) / (float(wg) / 1000.0))))
     # Try to parse candidate package size (e.g. '950г', '1кг', '500г', '1л')
     pkg = str(cand.get("package") or "") + " " + str(cand.get("name") or "")
     m = re.search(r"(\d+(?:[.,]\d+)?)\s*(кг|г|гр|л|мл)\b", pkg, re.I)
