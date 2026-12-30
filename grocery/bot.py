@@ -389,13 +389,8 @@ class GroceryBot:
         return {"inline_keyboard": rows}
 
     def show_menu(self, chat_id: int, edit_message_id: int | None = None):
-        p = self.profile(chat_id)
-        text = (
-            "Главное меню\n"
-            f"Магазины: {', '.join(self.providers[s].name if s in self.providers else s for s in p['stores'])}\n"
-            f"Разделение от: {p['switch_threshold']:g} ₽"
-        )
-        return self._render(chat_id, text, self.menu_keyboard(chat_id), edit_message_id)
+        # Keep the main menu title only (details live in Настройки).
+        return self._render(chat_id, "Главное меню", self.menu_keyboard(chat_id), edit_message_id)
 
     def show_info(self, chat_id: int, text: str, edit_message_id: int | None = None, back: str = "menu:main"):
         kb = {"inline_keyboard": [self._back_row(back)]}
@@ -727,26 +722,34 @@ class GroceryBot:
             edit_message_id,
         )
 
+    def _ack_callback(self, cq: dict):
+        """Best-effort answerCallbackQuery: a network error here must never break the handler."""
+        try:
+            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq.get("id")})
+        except Exception:
+            pass
+
     # ---------- callbacks ----------
     def handle_callback(self, cq: dict):
+        # Always acknowledge first (stops Telegram's loading spinner), ignoring a transient
+        # network failure — otherwise the whole callback would be lost and the button would
+        # appear "dead" until the user re-enters the menu.
+        self._ack_callback(cq)
         data = cq.get("data", "")
         chat_id = cq["message"]["chat"]["id"]
         mid = cq["message"]["message_id"]
         if data.startswith("fav:"):
             action = data.split(":", 1)[1]
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self._handle_favorite_action(chat_id, mid, action)
             return
         if data.startswith("q:"):
             # q:<qid>:<yes|no|alt>
             parts = data.split(":")
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             if len(parts) >= 3:
                 self._handle_question_action(chat_id, mid, parts[1], parts[2])
             return
         if data.startswith("acc:"):
             action = data.split(":", 1)[1]
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             if action == "vk_keys":
                 self.cmd_vkusvill_setup(chat_id, back_message_id=mid)
             elif action == "vk_login":
@@ -765,7 +768,6 @@ class GroceryBot:
             return
         if data.startswith("menu:"):
             action = data.split(":", 1)[1]
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             if action in ("main", "back"):
                 self._cleanup_setup(chat_id)
                 self.show_menu(chat_id, edit_message_id=mid)
@@ -816,7 +818,6 @@ class GroceryBot:
             rest = [s for s in self.providers if s != first]
             p["store_priority"] = [first] + rest
             self.save_profile(chat_id, p)
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self.show_priority(chat_id, mid)
             return
         if data.startswith("num:"):
@@ -824,7 +825,6 @@ class GroceryBot:
             p = self.profile(chat_id)
             p[key] = float(val_s)
             self.save_profile(chat_id, p)
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             if key == "balance_diff_threshold":
                 self.show_diff(chat_id, mid)
             else:
@@ -835,7 +835,6 @@ class GroceryBot:
             p = self.profile(chat_id)
             p["schedule"] = {"days": days_s.split(","), "time": hm}
             self.save_profile(chat_id, p)
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self.show_triggers(chat_id, mid)
             return
         if data.startswith("qlevel:"):
@@ -843,16 +842,13 @@ class GroceryBot:
             p = self.profile(chat_id)
             p["question_level"] = lvl
             self.save_profile(chat_id, p)
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self.show_questions(chat_id, mid)
             return
         if data == "man:view":
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self.show_info(chat_id, self.manifest_text(chat_id), edit_message_id=mid, back="menu:manifest")
             return
         if data == "man:edit" or data.startswith("man:edit:"):
             page = int(data.split(":", 2)[2]) if data.count(":") == 2 else 0
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self.show_manifest_edit(chat_id, edit_message_id=mid, page=page)
             return
         if data.startswith("man:del:"):
@@ -863,7 +859,6 @@ class GroceryBot:
                 items.pop(idx)
                 p["manifest"] = items
                 self.save_profile(chat_id, p)
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             if items:
                 self.show_manifest_edit(chat_id, edit_message_id=mid, page=0)
             else:
@@ -873,11 +868,9 @@ class GroceryBot:
             p = self.profile(chat_id)
             p["manifest"] = []
             self.save_profile(chat_id, p)
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self.show_manifest(chat_id, mid)
             return
         if data == "addr:pick_lenta":
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self.show_lenta_hubs(chat_id, edit_message_id=mid)
             return
         if data.startswith("lenta_hub:"):
@@ -890,17 +883,14 @@ class GroceryBot:
                 p["lenta_hub_name"] = hub.get("label")
             self.pending.pop(chat_id, None)
             self.save_profile(chat_id, p)
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self.show_address(chat_id, edit_message_id=mid)
             return
         if data.startswith("ask:"):
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self._start_input_prompt(chat_id, data.split(":", 1)[1], menu_message_id=mid)
             return
         if data.startswith("choose:"):
             sid = data.split(":", 1)[1]
             pend = self.pending.pop(chat_id, None)
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self._delete_message(chat_id, mid)
             if pend and sid in pend["picks"]:
                 try:
@@ -917,7 +907,6 @@ class GroceryBot:
         if data.startswith("auth:"):
             _, action, bad = data.split(":", 2)
             self.pending.pop(chat_id, None)
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self._delete_message(chat_id, mid)
             if action == "wait":
                 self.send(chat_id, "Хорошо, повторю запуск через 1 час.")
@@ -938,7 +927,6 @@ class GroceryBot:
                 p["stores"].append(s)
             p["store_priority"] = list(p["stores"])
             self.save_profile(chat_id, p)
-            self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
             self.show_stores(chat_id, mid)
 
     # ---------- interactive text prompts (no "/" commands) ----------

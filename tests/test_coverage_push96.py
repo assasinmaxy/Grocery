@@ -618,3 +618,55 @@ def test_reminder_two_hours_before_scheduled_purchase():
     bot3.state.save_message(3, 1, "u", "молоко")
     bot3.check_reminders(datetime(2026, 12, 30, 13, 30))
     assert any("допишите" in t for _, t in api3.sent), api3.sent
+
+
+def test_callback_survives_answer_callback_network_error():
+    """A failed answerCallbackQuery (Connection reset) must not swallow the button press."""
+    from grocery.bot import GroceryBot
+
+    class _FlakyAPI:
+        def __init__(self):
+            self.edited = []
+            self.sent = []
+            self.fail_answers = True
+
+        def call_json(self, method, params=None):
+            params = params or {}
+            if method == "answerCallbackQuery" and self.fail_answers:
+                raise ConnectionResetError("[Errno 104] Connection reset by peer")
+            if method == "editMessageText":
+                self.edited.append((params.get("chat_id"), params.get("text", ""), params.get("reply_markup")))
+                return {"ok": True, "result": {"message_id": params.get("message_id")}}
+            return {"ok": True}
+
+        def send_message(self, chat_id, text, **kw):
+            self.sent.append((chat_id, text, kw.get("reply_markup")))
+            return {"ok": True, "result": {"message_id": 77}}
+
+        def get_chat(self, chat_id):
+            return {}
+
+    api = _FlakyAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    # "ВкусВилл: аккаунт" button must still open the account screen even though ack fails
+    bot.handle_callback({"id": "cb1", "data": "menu:shop_vv",
+                         "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert api.edited, "store account screen must still render"
+    assert "ВкусВилл — аккаунт" in api.edited[-1][1]
+
+    # And the same for menu:shops
+    bot.handle_callback({"id": "cb2", "data": "menu:shops",
+                         "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert "Настройки магазинов" in api.edited[-1][1]
+
+
+def test_main_menu_shows_only_title():
+    from grocery.bot import GroceryBot
+
+    api = _MiniAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    bot.profile(1)["stores"] = ["vkusvill", "lenta"]
+    bot.show_menu(1)
+    text = api.sent[-1][1]
+    assert text == "Главное меню"
+    assert "Магазины:" not in text and "Разделение" not in text
