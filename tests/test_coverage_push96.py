@@ -670,3 +670,81 @@ def test_main_menu_shows_only_title():
     text = api.sent[-1][1]
     assert text == "Главное меню"
     assert "Магазины:" not in text and "Разделение" not in text
+
+
+def test_lenta_find_stores_by_tk_and_address(monkeypatch):
+    from grocery.stores.lenta import LentaProvider
+    lp = LentaProvider()
+    stores = [
+        {"id": "0293", "address": "ш. Дмитровское., д.116Д", "city": "Москва", "type": "hypermarket",
+         "latitude": 55.9016, "longitude": 37.5473},
+        {"id": "0108", "address": "ш. Дмитровское, д.10", "city": "Москва", "type": "hypermarket",
+         "latitude": 55.75, "longitude": 37.6},
+    ]
+
+    def fake_call(tool, args):
+        q = (args.get("query") or "").lower()
+        if tool == "storefront_stores_list":
+            items = [s for s in stores if q and (q in s["address"].lower() or q.lstrip("0") in s["id"].lstrip("0") or q in "тк" + s["id"])]
+            return {"data": {"total": len(items), "items": items}, "ok": True}
+        if tool == "storefront_resolve_store":
+            code = int(args["storeCode"])
+            return {"data": {"hubs": [
+                {"storeId": 293, "format": "hyper", "address": "Москва, Дмитровское ш., 116Д", "distance": 0},
+            ]}, "ok": True}
+        return {"ok": True, "data": {}}
+
+    lp.client.call_tool = fake_call
+    # "ТК293" -> searches "293"
+    found = lp.find_stores("ТК293", city="Москва")
+    assert [it["id"] for it in found] == ["0293"]
+    hub = lp.store_from_list_item(found[0])
+    assert hub["store_id"] == 293 and hub["format"] == "hyper"
+    assert "Дмитровское" in hub["label"]
+
+    # Address query finds the matching store first
+    found2 = lp.find_stores("Дмитровское 116Д", city="Москва")
+    assert found2 and found2[0]["id"] == "0293"
+
+    # Empty query -> nothing
+    assert lp.find_stores("  ") == []
+
+
+def test_send_run_prints_selected_lenta_store_hint():
+    from grocery.bot import GroceryBot
+
+    class _P:
+        name = "Лента"
+
+    api = _MiniAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _P()}, api=api)
+    bot.profile(1)["lenta_hub_name"] = "Гипер Лента Дмитровское ш., 116Д"
+    bot.send_run(1, [("lenta", "https://lenta.com/basket/?share_id=1", 1500.0)], [], "A", 1500.0, "command")
+    text = api.sent[-1][1]
+    assert "Магазин: Гипер Лента Дмитровское ш., 116Д" in text
+    assert "выберите его на сайте" in text
+
+    api2 = _MiniAPI()
+    bot2 = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _P()}, api=api2)
+    bot2.send_run(1, [("lenta", "https://lenta.com/basket/?share_id=1", 1500.0)], [], "A", 1500.0, "command")
+    assert "Магазин Ленты не выбран" in api2.sent[-1][1]
+
+
+def test_find_lenta_store_flow_asks_and_shows_results():
+    from grocery.bot import GroceryBot
+
+    class _Prov:
+        id = "lenta"
+        name = "Лента"
+
+        def find_stores(self, query, city=""):
+            return [{"id": "0293", "address": "ш. Дмитровское., д.116Д", "city": "Москва", "type": "hypermarket"}]
+
+        def store_from_list_item(self, it):
+            return {"store_id": 293, "format": "hyper", "address": "Москва, Дмитровское ш., 116Д",
+                    "distance": None, "label": "Гипер Лента Дмитровское ш., 116Д"}
+
+    api = _MiniAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _Prov()}, api=api)
+    bot._find_lenta_store(1, "ТК293")
+    assert any("Найденные магазины Ленты" in t for _, t in api.sent), api.sent

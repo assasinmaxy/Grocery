@@ -661,6 +661,7 @@ class GroceryBot:
         rows = [
             [{"text": "Ввести адрес", "callback_data": "ask:address"}],
             [{"text": "Выбрать магазин Ленты", "callback_data": "addr:pick_lenta"}],
+            [{"text": "Найти магазин по адресу/коду", "callback_data": "ask:lenta_store"}],
             self._back_row("menu:shops"),
         ]
         return self._render(
@@ -668,6 +669,43 @@ class GroceryBot:
             f"Лента — магазин по адресу\n"
             f"Адрес доставки: {cur}\n"
             f"Магазин Ленты: {hub_name}",
+            {"inline_keyboard": rows},
+            edit_message_id,
+        )
+
+    def _find_lenta_store(self, chat_id: int, query: str, edit_message_id: int | None = None):
+        """Find Lenta store by address / TK code / name and offer to pick it."""
+        prov = self.providers.get("lenta")
+        if not prov or not hasattr(prov, "find_stores"):
+            return self.show_info(chat_id, "Поиск магазина Ленты недоступен.", edit_message_id=edit_message_id, back="menu:shop_lenta")
+        city = infer_city(query)
+        try:
+            found = prov.find_stores(query, city="" if len(query) < 3 else city)
+        except Exception:
+            found = []
+        if not found:
+            try:
+                found = prov.find_stores(query, city="")
+            except Exception:
+                found = []
+        hubs = []
+        for it in found[:20]:
+            h = prov.store_from_list_item(it) if hasattr(prov, "store_from_list_item") else None
+            if h:
+                hubs.append(h)
+        if not hubs:
+            return self.show_info(
+                chat_id,
+                f"По запросу «{query}» магазины Ленты не найдены. Уточните адрес или код ТК.",
+                edit_message_id=edit_message_id,
+                back="menu:shop_lenta",
+            )
+        self.pending[chat_id] = {"kind": "lenta_hubs", "hubs": {str(h["store_id"]): h for h in hubs}}
+        rows = [[{"text": h["label"][:64], "callback_data": f"lenta_hub:{h['store_id']}"}] for h in hubs]
+        rows.append(self._back_row("menu:shop_lenta"))
+        return self._render(
+            chat_id,
+            f"Найденные магазины Ленты по запросу «{query}»:\nВыберите подходящий:",
             {"inline_keyboard": rows},
             edit_message_id,
         )
@@ -940,6 +978,7 @@ class GroceryBot:
         self._cleanup_setup(chat_id)
         prompts = {
             "address": ("Пришлите адрес доставки отдельным сообщением (например: Москва, ул. Ленина, 1).", "menu:shop_lenta"),
+            "lenta_store": ("Пришлите адрес, код ТК или название магазина Ленты (например: Дмитровское 116Д или ТК293).", "menu:shop_lenta"),
             "threshold": ("Пришлите порог разделения на несколько корзин в рублях отдельным сообщением (например: 3500).", "menu:threshold"),
             "diff": ("Пришлите разницу сумм для разделения корзин в рублях отдельным сообщением (например: 300).", "menu:diff"),
             "schedule": ("Пришлите дни и время отдельным сообщением (например: wed,sat 15:00).", "menu:triggers"),
@@ -1168,7 +1207,9 @@ class GroceryBot:
             menu_mid = st.get("menu_msg")
             self.setup_state.pop(chat_id, None)
             p = self.profile(chat_id)
-            if kind == "address":
+            if kind == "lenta_store":
+                self._find_lenta_store(chat_id, value, menu_mid)
+            elif kind == "address":
                 p["address"] = value
                 p.pop("lenta_lat", None)
                 p.pop("lenta_lon", None)
@@ -2198,6 +2239,12 @@ class GroceryBot:
             for sid, url, t in links:
                 smart = wrap_store_link(sid, url)
                 lines.append(_html.escape(f"{self.providers[sid].name}: {t:.0f} ₽ — {smart}"))
+                if sid == "lenta":
+                    hub = (self.profile(chat_id).get("lenta_hub_name") or "").strip()
+                    if hub:
+                        lines.append(_html.escape(f"Магазин: {hub} — выберите его на сайте (ссылка не помнит магазин)."))
+                    else:
+                        lines.append(_html.escape("Магазин Ленты не выбран — укажите его в Настройках, чтобы корзина совпадала по наличию."))
         if w_list:
             if lines:
                 lines.append("")

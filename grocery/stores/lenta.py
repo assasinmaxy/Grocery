@@ -134,6 +134,118 @@ class LentaProvider(StoreProvider):
         except Exception:
             return None
 
+    def find_stores(self, query: str, city: str = "", limit: int = 20) -> List[Dict[str, Any]]:
+        """Find Lenta stores by address / TK code / name.
+
+        storefront_stores_list matches on single tokens (a full "street 116D" query
+        returns 0), so we try the full query and then fall back to its tokens,
+        ranking results that contain most of the query words in the address.
+        """
+        import re as _re
+        raw = (query or "").strip()
+        if not raw:
+            return []
+        # "ТК293" / "TK 293" -> "293"
+        norm = _re.sub(r"^\s*(?:тк|tk)\s*", "", raw, flags=_re.I).strip() or raw
+        tokens = [t for t in _re.split(r"[\s,]+", norm) if len(t) >= 2]
+        tries: List[str] = [norm]
+        for t in tokens:
+            if t not in tries:
+                tries.append(t)
+        collected: Dict[str, Dict[str, Any]] = {}
+        order: List[str] = []
+        for q in tries:
+            if len(q) < 2:
+                continue
+            res_items: List[Dict[str, Any]] = []
+            for page in range(1, 3):
+                args: Dict[str, Any] = {"page": page, "query": q}
+                if city:
+                    args["city"] = city
+                try:
+                    res = self.client.call_tool("storefront_stores_list", args)
+                except Exception:
+                    break
+                data = res.get("data", res) if isinstance(res, dict) else {}
+                items = list(data.get("items") or []) if isinstance(data, dict) else []
+                if not items:
+                    break
+                res_items.extend(items)
+                total = int(data.get("total") or 0) if isinstance(data, dict) else 0
+                if page * 10 >= total:
+                    break
+            for it in res_items:
+                code = str(it.get("id") or "")
+                if not code or code in collected:
+                    continue
+                collected[code] = it
+                order.append(code)
+            if len(collected) >= limit * 2:
+                break
+        if not collected:
+            return []
+        def score(it: Dict[str, Any]) -> Tuple[int, int]:
+            text = f"{it.get('address') or ''} {it.get('city') or ''} {it.get('name') or ''} {it.get('id') or ''}".lower()
+            t_norm = str(it.get("id") or "").lower()
+            hits = sum(1 for t in tokens if t.lower() in text)
+            # prefer exact TK/code match and multi-token address matches
+            exact = 0 if (t_norm and t_norm.lstrip("0") == norm.lower().lstrip("0")) else 1
+            return (-hits, exact)
+        ordered = sorted(collected.values(), key=score)
+        return ordered[:limit]
+
+    def store_from_list_item(self, it: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Resolve a storefront_stores_list item into a hub record usable as Lenta location."""
+        code = str(it.get("id") or "")
+        if not code:
+            return None
+        stype = (it.get("type") or "").lower()
+        fmt_map = {"hypermarket": "hyper", "supermarket": "super", "hyper": "hyper", "super": "super",
+                   "econom": "econom", "mm": "mm", "dy": "dy", "alco": "alco", "zoo": "zoo"}
+        fmt = fmt_map.get(stype, stype or "dy")
+        try:
+            res = self.client.call_tool("storefront_resolve_store", {"storeCode": code})
+            data = res.get("data", res) if isinstance(res, dict) else {}
+            hubs = list(data.get("hubs") or []) if isinstance(data, dict) else []
+            for h in hubs:
+                if (h.get("format") or "").lower() == fmt and h.get("distance") in (0, 0.0):
+                    sid = h.get("storeId") or h.get("aliasId") or h.get("id")
+                    if sid is not None:
+                        addr = (h.get("address") or it.get("address") or "").strip()
+                        return {
+                            "store_id": int(sid),
+                            "format": fmt,
+                            "address": addr,
+                            "distance": None,
+                            "label": format_hub_label({"format": fmt, "address": addr}),
+                        }
+            for h in hubs:
+                if (h.get("format") or "").lower() == fmt:
+                    sid = h.get("storeId") or h.get("aliasId") or h.get("id")
+                    if sid is not None:
+                        addr = (h.get("address") or it.get("address") or "").strip()
+                        return {
+                            "store_id": int(sid),
+                            "format": fmt,
+                            "address": addr,
+                            "distance": h.get("distance"),
+                            "label": format_hub_label({"format": fmt, "address": addr}),
+                        }
+        except Exception:
+            pass
+        try:
+            sid = int(code)
+        except Exception:
+            return None
+        addr = (it.get("address") or "").strip()
+        return {
+            "store_id": sid,
+            "format": fmt,
+            "address": addr,
+            "distance": None,
+            "label": format_hub_label({"format": fmt, "address": addr}),
+        }
+
     def resolve_hubs(self, latitude: float, longitude: float, limit: int = 20,
                      city: Optional[str] = None, super_limit: int = 20, hyper_limit: int = 20) -> List[Dict[str, Any]]:
         """Return the nearest Lenta stores of any food format sorted by distance.
