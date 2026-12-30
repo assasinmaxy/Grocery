@@ -83,9 +83,11 @@ def test_handle_message_other_chat_type_and_empty():
     bot, api, _, _ = _bot_with({}, {})
     bot.handle_update({"update_id": 1, "message": {"message_id": 1, "chat": {"id": 1, "type": "private"},
                                                    "from": {"id": 2}, "text": "говядина"}})
-    assert api.sent == [] or True
+    assert api.sent == []
+    assert len(bot.state.get_messages(1)) == 0
     bot.handle_update({"update_id": 2, "message": {"message_id": 2, "chat": {"id": 1, "type": "private"},
                                                    "from": {"id": 2}, "text": ""}})
+    assert len(bot.state.get_messages(1)) == 0
 
 
 def test_followup_no_cart_returns_false():

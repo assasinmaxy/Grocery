@@ -65,7 +65,7 @@ def test_llm_parse_in_bot_and_warnings():
     assert bot.llm_calls >= 2
 
 
-def test_simple_wish_does_not_call_llm():
+def test_simple_wish_uses_batch_expand_choose_review():
     api = FakeAPI()
     vv = SeqProvider("vkusvill", "ВкусВилл", {"говядина": [_prod(1, 1000)]})
     ln = SeqProvider("lenta", "Лента", {"говядина": [_prod(3, 1000)]})
@@ -83,7 +83,7 @@ def test_simple_wish_does_not_call_llm():
     assert bot.llm_calls == 5
 
 
-def test_preflight_two_chats_no_repeat_and_no_llm():
+def test_preflight_two_chats_no_repeat_and_uses_llm_pipeline():
     from datetime import datetime
     api = FakeAPI()
     vv = SeqProvider("vkusvill", "ВкусВилл", {"говядина": [_prod(1, 1000)]})

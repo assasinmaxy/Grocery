@@ -1,0 +1,254 @@
+"""Targeted meaningful tests for remaining uncovered branches across grocery/."""
+import io
+import json
+import urllib.error
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from grocery.audit_log import AuditLogger
+from grocery.balance import find_plan, threshold_choice
+from grocery.bot import GroceryBot
+from grocery.llm import LLMClient, LLMError
+from grocery.mcp_client import MCPClient, MCPError
+from grocery.oauth import OAuthConfig, OAuthManager
+from grocery.parsing import parse_wish, split_message_products
+from grocery.ranking import score_candidate
+from grocery.state import State
+from grocery.stores.lenta import LentaProvider, format_hub_label, geocode_address
+from grocery.stores.vkusvill import VkusVillProvider, _extract_availability
+from grocery.telegram_api import TelegramAPI
+
+
+class _Resp:
+    def __init__(self, body: str, headers: dict | None = None):
+        self._body = body.encode()
+        self.headers = headers or {}
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+# ---------- stores/lenta.py ----------
+def test_lenta_format_hub_label_and_geocode_empty(monkeypatch):
+    assert format_hub_label({"type": "hypermarket", "address": "Москва, Ленина 1"}) == "Гипер Лента Ленина 1"
+    assert format_hub_label({"type": "supermarket", "address": "СПб, Невский 1"}) == "Супер Лента СПб, Невский 1"
+    assert geocode_address("   ") is None
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=15: _Resp("[]"))
+    assert geocode_address("несуществующий город 9999") is None
+
+
+def test_lenta_list_stores_pagination_and_resolve_store_fallback(monkeypatch):
+    lp = LentaProvider()
+    pages = {
+        1: {"data": {"total": 12, "items": [
+            {"id": "10", "type": "supermarket", "address": "ул. 1", "latitude": 55.75, "longitude": 37.61},
+        ]}},
+        2: {"data": {"total": 12, "items": [
+            {"id": "11", "type": "supermarket", "address": "ул. 2", "latitude": 55.76, "longitude": 37.61},
+        ]}},
+    }
+
+    def fake_call(tool, args):
+        if tool == "storefront_stores_list":
+            if args.get("query") == "supermarket":
+                return pages.get(args["page"], {"data": {"total": 12, "items": []}})
+            return {"data": {"total": 0, "items": []}}
+        if tool == "storefront_resolve_store":
+            raise RuntimeError("resolve down")
+        return {}
+
+    monkeypatch.setattr(lp.client, "call_tool", fake_call)
+    monkeypatch.setattr("grocery.stores.lenta.time.sleep", lambda *a: None)
+    hubs = lp.resolve_hubs(55.75, 37.61, city="Москва", super_limit=5, hyper_limit=2)
+    # Fallback to numeric storeCode when storefront_resolve_store fails
+    assert [h["store_id"] for h in hubs] == [10, 11]
+
+
+def test_lenta_resolve_store_id_non_numeric_and_list_error(monkeypatch):
+    lp = LentaProvider()
+    assert lp._resolve_store_id("bad_code", "super") is None
+    monkeypatch.setattr(lp.client, "call_tool", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert lp._list_stores_by_type("Москва", "supermarket", max_pages=2) == []
+
+
+# ---------- stores/vkusvill.py ----------
+def test_vkusvill_extract_availability_variants():
+    assert _extract_availability({"is_available": False}) is False
+    assert _extract_availability({"availability": {"available": True}}) is True
+    assert _extract_availability({"availability": {"status": "unavailable"}}) is False
+    assert _extract_availability({"availability": {"status": "в наличии"}}) is True
+    assert _extract_availability({"availability": "нет в наличии"}) is False
+    assert _extract_availability({"availability": "в наличии"}) is True
+    vv = VkusVillProvider()
+    assert vv.check_auth()["authorized"] is False
+    vv.set_token("tok")
+    assert vv.check_auth()["authorized"] is True
+    assert vv.client.headers["Authorization"] == "Bearer tok"
+
+
+# ---------- telegram_api.py ----------
+def test_telegram_api_send_photo_and_send_document(monkeypatch):
+    captured = []
+
+    def fake_urlopen(req, timeout=30):
+        captured.append((req.full_url, req.data))
+        return _Resp(json.dumps({"ok": True, "result": {"message_id": 77}}))
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    api = TelegramAPI("tok")
+    r_photo = api.send_photo(1, "https://img/p.png", caption="Сыр" * 400)
+    assert r_photo["ok"] is True
+    payload = json.loads(captured[-1][1].decode())
+    assert len(payload["caption"]) <= 1024
+
+    r_doc = api.send_document(1, "profile.yaml", b"budget: 5000\n", caption="cfg")
+    assert r_doc["ok"] is True
+    assert b"profile.yaml" in captured[-1][1]
+
+
+def test_telegram_api_get_updates_handles_not_ok(monkeypatch):
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=30: _Resp(json.dumps({"ok": False})))
+    api = TelegramAPI("tok")
+    assert api.get_updates() == []
+
+
+# ---------- llm.py ----------
+def test_llm_json_and_choose_candidates_batch_variants(monkeypatch):
+    client = LLMClient(api_key="k")
+    # Integer shortcut in choose_candidates_batch
+    monkeypatch.setattr(client, "chat", lambda *a, **k: json.dumps({"k1": 0, "k2": "bad", "unknown": 0}))
+    res = client.choose_candidates_batch([
+        {"key": "k1", "wish": "сыр", "store": "lenta", "candidates": [{"name": "Сыр", "price": 100}]},
+        {"key": "k2", "wish": "хлеб", "store": "lenta", "candidates": [{"name": "Хлеб", "price": 50}]},
+    ])
+    assert res["k1"] == {"index": 0, "match_pct": 80, "reason": ""}
+    assert res["k2"]["index"] is None
+    assert "unknown" not in res
+
+    monkeypatch.setattr(client, "chat", lambda *a, **k: "[]")
+    with pytest.raises(LLMError, match="expected object"):
+        client.choose_candidates_batch([{"key": "k1", "wish": "сыр", "store": "lenta", "candidates": []}])
+
+    # Non-JSON error in _json includes preview
+    with pytest.raises(LLMError, match="did not return valid JSON"):
+        client._json("not json")
+
+
+# ---------- oauth.py ----------
+def test_oauth_verify_client_network_and_refresh_error(monkeypatch):
+    saved = {}
+    oa = OAuthManager(
+        OAuthConfig(client_id="cid", client_secret="sec", redirect_uri="https://157-228-141-19.nip.io/callback"),
+        get_state=lambda cid: saved.get(cid, {}),
+        set_state=lambda cid, st: saved.__setitem__(cid, st),
+    )
+
+    def fail_urlopen(req, timeout=30):
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad", {}, io.BytesIO(b'{"error":"invalid_client"}'))
+
+    monkeypatch.setattr("urllib.request.urlopen", fail_urlopen)
+    res = oa.verify_client("cid", "sec")
+    assert isinstance(res, dict) and res.get("ok") is False
+
+    # Refresh with stored refresh_token failing returns None cleanly
+    saved[1] = {"tokens": {"refresh_token": "rt1"}}
+    assert oa.refresh(1) is None
+
+
+# ---------- parsing.py ----------
+def test_parsing_empty_and_multi_product_split():
+    w = parse_wish("   ")
+    assert w.unclear is True and w.name == ""
+    assert split_message_products("") == []
+    assert split_message_products("молоко, хлеб и сыр") == ["молоко", "хлеб", "сыр"]
+
+
+# ---------- balance.py ----------
+def test_balance_threshold_choice_single_and_empty():
+    assert threshold_choice({}) == ("vkusvill", False)
+    assert threshold_choice({"lenta": 500}) == ("lenta", False)
+    assert threshold_choice({"vkusvill": 1000, "lenta": 900}, threshold=300) == ("vkusvill", False)
+    assert threshold_choice({"vkusvill": 1500, "lenta": 1000}, threshold=300) == ("lenta", True)
+
+
+# ---------- state.py ----------
+def test_state_preflight_and_chat_ids(tmp_path):
+    st = State(str(tmp_path / "s.sqlite"))
+    st.save_message(10, 1, "u", "сыр")
+    assert 10 in st.chat_ids()
+    st.add_preflight(10, "id1", "Сыр", "link_sent", run_date="2026-12-30")
+    assert st.has_preflight(10, "2026-12-30") is True
+    assert st.has_preflight(10, "2026-12-31") is False
+
+
+# ---------- audit_log.py ----------
+def test_audit_logger_ignores_unwritable_dir(tmp_path):
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("file", encoding="utf-8")
+    al = AuditLogger(log_dir=str(blocker / "sub"))
+    # Must never crash the bot even if log directory cannot be created
+    al.log("evt", {"a": 1})
+    al.prune()
+
+
+# ---------- ranking.py ----------
+def test_ranking_score_candidate_empty_tokens():
+    w = parse_wish("")
+    sc = score_candidate(w, {"name": "", "price": 50})
+    assert sc[0] == 5
+
+
+# ---------- bot.py ----------
+def test_bot_favorite_action_no_state_and_no_more_alts():
+    class _API:
+        def __init__(self):
+            self.edited = []
+            self.deleted = []
+
+        def call_json(self, method, params=None):
+            if method == "deleteMessage":
+                self.deleted.append((params["chat_id"], params["message_id"]))
+            if method == "editMessageText":
+                self.edited.append(params["text"])
+            return {"ok": True}
+
+    api = _API()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    # alt with no pending_fav deletes stale message
+    bot._handle_favorite_action(1, 55, "alt")
+    assert (1, 55) in api.deleted
+
+    # alt with single item and no alternatives reports none left
+    bot.pending_fav[1] = {
+        "items": [{"id": "1", "key": "k", "name": "Сыр", "price": 300, "q": 1}],
+        "best": {"id": "1", "key": "k", "name": "Сыр", "price": 300, "q": 1},
+        "alternatives": [],
+        "alternatives_by_key": {},
+    }
+    bot._handle_favorite_action(1, 56, "alt")
+    assert "не нашлось" in api.edited[-1]
+    assert 1 not in bot.pending_fav
+
+
+def test_bot_edit_card_with_photo_fallback_to_text():
+    calls = []
+
+    class _API:
+        def call_json(self, method, params=None):
+            calls.append(method)
+            if method in ("editMessageMedia", "editMessageCaption"):
+                return {"ok": False, "description": "fail"}
+            return {"ok": True}
+
+    bot = GroceryBot(token="x", db_path=":memory:", api=_API())
+    res = bot._edit_card_with_photo(1, 10, "text", image="https://img/a.png", has_photo=True)
+    assert res is False
+    assert calls == ["editMessageMedia", "editMessageCaption", "editMessageText"]

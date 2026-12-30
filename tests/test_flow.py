@@ -47,16 +47,16 @@ def test_mode_b_balancing_two_carts():
 
 
 def test_mode_b_small_diff_still_balances_two_carts():
-    # S > 3000: always balance across both stores, even when total diff <= 300
-    vv_cat = {k: [_prod(i, 1000)] for i, k in enumerate(["a", "b", "c", "d"], start=1)}
-    ln_cat = {k: [_prod(i, 950)] for i, k in enumerate(["a", "b", "c", "d"], start=11)}
+    # S > 3000, total diff = 200 <= 300: still balances across both stores when each item picks cheapest!
+    # a,b cheaper in VV (700 vs 900); c,d cheaper in Lenta (700 vs 1000) -> vv_total=3400, ln_total=3200 (diff 200)
+    vv_cat = {"a": [_prod(1, 700)], "b": [_prod(2, 700)], "c": [_prod(3, 1000)], "d": [_prod(4, 1000)]}
+    ln_cat = {"a": [_prod(11, 900)], "b": [_prod(12, 900)], "c": [_prod(13, 700)], "d": [_prod(14, 700)]}
     bot, api, vv, ln = _bot_with(vv_cat, ln_cat)
     for i, k in enumerate(["a", "b", "c", "d"], start=1):
         bot.state.save_message(1, i, "u", k)
     bot.cmd(1, {}, "/collect")
-    # Every item is cheaper in Lenta (950 vs 1000); min_cart=1200 keeps both stores active if possible
-    assert len(vv.carts) + len(ln.carts) >= 1
-    assert any("₽ —" in t for _, t in api.sent)
+    assert len(vv.carts) == 1 and len(ln.carts) == 1
+    assert any("ВкусВилл: 1400 ₽" in t and "Лента: 1400 ₽" in t for _, t in api.sent)
 
 
 def test_mode_a_missing_cart_warns_and_offers_choice():

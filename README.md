@@ -119,3 +119,8 @@
 ```bash
 python3 -m pytest -q --cov=grocery --cov-report=term-missing
 ```
+
+Текущее состояние: `300 passed, 1 skipped`, общее покрытие **94%**
+(`vkusvill.py` — 100%, `ranking.py` — 99%, `parsing.py` — 97%,
+`lenta.py` / `mcp_client.py` — 95%, `bot.py` — 94%, `state.py` — 94%,
+`oauth.py` — 93%).
