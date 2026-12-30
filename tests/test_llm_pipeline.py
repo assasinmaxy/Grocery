@@ -162,7 +162,7 @@ def test_llm_review_fails_after_5_iterations_triggers_remove_button_not_stoplist
     # and finalizes (cart is now empty!)
     rm_cb = btns[1]["callback_data"]
     bot.handle_callback({"id": "c1", "data": rm_cb, "message": {"chat": {"id": 1}, "message_id": 60}})
-    assert "Убрано из корзины" in api.edited[-1][2]
+    assert (1, 60) in api.deleted
     assert bot.last_cart[1]["items"] == []
     assert any("корзина пуста" in t for _, t, _ in api.sent)
     assert not any(m.get("item") == "Сок с печеньем, 200мл" and m.get("level") == "forbidden" for m in bot.profile(1)["manifest"])

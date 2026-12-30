@@ -221,7 +221,7 @@ def test_question_cards_yes_no_alt_buttons():
     # Click "Убрать" -> removes from cart, does NOT add to forbidden manifest
     no_cb = api.edited[-1][3]["inline_keyboard"][0][1]["callback_data"]
     bot.handle_callback({"id": "c2", "data": no_cb, "message": {"chat": {"id": 1}, "message_id": 50}})
-    assert "Убрано из корзины" in api.edited[-1][2]
+    assert (1, 50) in api.deleted
     assert not any(m["item"] == "Совершенно другой товар Б" and m["level"] == "forbidden" for m in bot.profile(1)["manifest"])
 
     # Another question: click "Да" -> adds to normal manifest
@@ -230,4 +230,4 @@ def test_question_cards_yes_no_alt_buttons():
     q_cards2 = [(t, rm) for _, t, rm in api.sent if rm and "inline_keyboard" in rm]
     yes_cb = q_cards2[-1][1]["inline_keyboard"][0][0]["callback_data"]
     bot.handle_callback({"id": "c3", "data": yes_cb, "message": {"chat": {"id": 1}, "message_id": 51}})
-    assert "Подтверждено" in api.edited[-1][2]
+    assert (1, 51) in api.deleted

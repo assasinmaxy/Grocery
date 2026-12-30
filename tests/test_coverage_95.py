@@ -363,7 +363,7 @@ def test_bot_question_card_edge_cases():
     # Pressing "Замена" when alternatives are empty closes the card cleanly
     bot.pending_questions[1] = {"q1": {"key": "k", "wish_name": "сыр", "chosen_name": "Сыр А", "alternatives": []}}
     bot._handle_question_action(1, 56, "q1", "alt")
-    assert "не нашлось" in api.edited[-1][2]
+    assert (1, 56) in api.deleted
 
 
 def test_bot_finalize_empty_picks_and_no_links():
@@ -1096,7 +1096,8 @@ def test_question_alt_empty_removes_item_from_store_cart():
         "q1": {"key": "соус", "store": "vkusvill", "wish_name": "Очень острый соус", "chosen_name": "Соус не острый", "alternatives": []}
     }
     bot._handle_question_action(1, 88, "q1", "alt")
-    assert "убрана из корзины" in api.edited[-1][2]
+    # Closed card is deleted from the chat (no leftover technical message)
+    assert (1, 88) in api.deleted
     assert "vkusvill" not in created
     assert "lenta" in created and created["lenta"][0]["name"] == "Сыр Пармезан"
 
@@ -1256,9 +1257,10 @@ def test_photo_cards_send_and_edit_with_fallback():
     bot._handle_question_action(1, 11, qids[0], "alt")
     assert len(api.media_edits) == 1 and api.media_edits[0][2]["media"] == "https://img/b.png"
 
-    # Yes closes card via editMessageCaption
+    # Yes deletes the answered card from the chat (no "Подтверждено: ..." leftovers)
     bot._handle_question_action(1, 11, qids[0], "yes")
-    assert len(api.caption_edits) == 1 and "Подтверждено" in api.caption_edits[0][2]
+    assert api.caption_edits == []
+    assert (1, 11) in api.deleted
 
     # When send_photo fails, falls back gracefully to plain text message
     api_fail = _PhotoAPI(photo_ok=False)

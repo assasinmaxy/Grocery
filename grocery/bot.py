@@ -2054,11 +2054,9 @@ class GroceryBot:
         if action == "yes":
             self.set_manifest_item(chat_id, q["chosen_name"], "normal")
             self.audit.log("question_yes", {"wish": q.get("wish_name"), "chosen": q.get("chosen_name"), "store": q.get("store")}, chat_id=chat_id)
-            self._edit_card_with_photo(
-                chat_id, message_id,
-                f"Подтверждено: «{q['wish_name']}» → {q['chosen_name']}",
-                has_photo=bool(q.get("has_photo")),
-            )
+            # Answered card is technical — remove it from the chat instead of leaving
+            # "Подтверждено: ..." messages behind.
+            self._delete_message(chat_id, message_id)
             store.pop(qid, None)
             self._maybe_finalize_after_question(chat_id, qid)
         elif action == "no":
@@ -2078,11 +2076,7 @@ class GroceryBot:
                     if not (it.get("key") == wkey and (not target_store or it.get("store") == target_store))
                 ]
             self.audit.log("question_remove", {"wish": q.get("wish_name"), "removed": q.get("chosen_name"), "key": wkey, "store": target_store}, chat_id=chat_id)
-            self._edit_card_with_photo(
-                chat_id, message_id,
-                f"Убрано из корзины: {q['chosen_name']}",
-                has_photo=bool(q.get("has_photo")),
-            )
+            self._delete_message(chat_id, message_id)
             store.pop(qid, None)
             self._maybe_finalize_after_question(chat_id, qid)
         elif action == "alt":
@@ -2104,11 +2098,7 @@ class GroceryBot:
                         if not (it.get("key") == wkey and (not target_store or it.get("store") == target_store))
                     ]
                 self.audit.log("question_alt_empty", {"wish": q.get("wish_name"), "store": target_store, "removed": True}, chat_id=chat_id)
-                self._edit_card_with_photo(
-                    chat_id, message_id,
-                    f"Других вариантов для «{q['wish_name']}» не нашлось — позиция убрана из корзины.",
-                    has_photo=bool(q.get("has_photo")),
-                )
+                self._delete_message(chat_id, message_id)
                 store.pop(qid, None)
                 self._maybe_finalize_after_question(chat_id, qid)
                 return
