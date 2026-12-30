@@ -98,8 +98,7 @@ def test_store_excluded_warning():
     for i, k in enumerate("abcd", start=1):
         bot.state.save_message(1, i, "u", k)
     bot.cmd(1, {}, "/collect")
-    txt = api.sent[-1][1]
-    assert "исключён" in txt
+    assert any("исключён" in str(e[1]) for e in api.sent)
 
 
 def test_lenta_check_auth_and_vv_token():

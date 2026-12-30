@@ -283,17 +283,21 @@ class LentaProvider(StoreProvider):
         }
 
     def nearest_store(self, latitude: float, longitude: float, fmt: str = "",
-                      city: Optional[str] = None) -> Optional[Dict[str, Any]]:
+                      city: Optional[str] = None,
+                      banned_ids: Optional[List[int]] = None) -> Optional[Dict[str, Any]]:
         """Pick the delivery hub of the wanted format for the coordinates.
 
         Mirrors the Lenta app: the user picks a delivery type (Гипер/Супер) for an
         address and Lenta decides the actual store. So we call
-        ``storefront_resolve_store(lat, lon)`` and take the hub of that format
-        (falling back to the nearest supermarket list lookup).
+        ``storefront_resolve_store(lat, lon)`` and take the hub of that format.
+        If the MCP hub is in ``banned_ids`` (stores the user marked as "нет в наличии"),
+        we fall back to the next nearest store of the same format, ranked by distance
+        to the address (city store list).
         """
         want = (fmt or "").strip().lower()
         if want not in ("hyper", "super"):
             want = "super"
+        ban = {int(x) for x in (banned_ids or []) if str(x).lstrip("-").isdigit()}
         hubs: List[Dict[str, Any]] = []
         try:
             res = self.client.call_tool(
@@ -306,19 +310,22 @@ class LentaProvider(StoreProvider):
             hubs = []
         candidates = [h for h in hubs if (h.get("format") or "").lower() == want]
         candidates.sort(key=lambda h: h.get("distance") if isinstance(h.get("distance"), (int, float)) else 10**9)
-        if candidates:
-            h = candidates[0]
+        # 1) MCP hub first — unless it is banned
+        for h in candidates:
             sid = h.get("storeId") or h.get("aliasId") or h.get("id")
-            if sid is not None:
-                addr = (h.get("address") or "").strip()
-                return {
-                    "store_id": int(sid),
-                    "format": want,
-                    "address": addr,
-                    "distance": h.get("distance"),
-                    "label": format_hub_label({"format": want, "address": addr}),
-                }
-        # Fallback: scan the city store list for the nearest shop of that format
+            if sid is None:
+                continue
+            if int(sid) in ban:
+                continue
+            addr = (h.get("address") or "").strip()
+            return {
+                "store_id": int(sid),
+                "format": want,
+                "address": addr,
+                "distance": h.get("distance"),
+                "label": format_hub_label({"format": want, "address": addr}),
+            }
+        # 2) Next nearest of the same format by distance (also used when MCP hub is banned)
         try:
             type_name = "hypermarket" if want == "hyper" else "supermarket"
             city_name = (city or "Москва").strip() or "Москва"
@@ -336,7 +343,7 @@ class LentaProvider(StoreProvider):
                 if not code:
                     continue
                 sid = self._resolve_store_id(code, want)
-                if sid is None:
+                if sid is None or int(sid) in ban:
                     continue
                 addr = (it.get("address") or "").strip()
                 return {
@@ -348,6 +355,19 @@ class LentaProvider(StoreProvider):
                 }
         except Exception:
             pass
+        # 3) Every store of that format is banned — take the MCP hub anyway (nothing else left)
+        for h in candidates:
+            sid = h.get("storeId") or h.get("aliasId") or h.get("id")
+            if sid is None:
+                continue
+            addr = (h.get("address") or "").strip()
+            return {
+                "store_id": int(sid),
+                "format": want,
+                "address": addr,
+                "distance": h.get("distance"),
+                "label": format_hub_label({"format": want, "address": addr}),
+            }
         return None
 
     def resolve_hubs(self, latitude: float, longitude: float, limit: int = 20,

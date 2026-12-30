@@ -132,7 +132,8 @@ def test_mode_a_small_order_picks_lenta_when_cheaper_by_more_than_300():
     bot, api, vv, ln = _bot_with({"говядина": [_prod(1, 1000)]}, {"говядина": [_prod(2, 500)]})
     bot.state.save_message(1, 1, "u", "говядина")
     bot.cmd(1, {}, "/collect")
-    assert "Лента" in api.sent[-1][1] and "₽" in api.sent[-1][1]
+    texts = [e[1] for e in api.sent]
+    assert any("Лента" in t and "₽" in t for t in texts)
 
 def test_mode_a_diff_le_300_picks_vv():
     bot, api, vv, ln = _bot_with({"говядина": [_prod(1, 1000)]}, {"говядина": [_prod(2, 800)]})

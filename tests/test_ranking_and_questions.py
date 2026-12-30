@@ -205,7 +205,8 @@ def test_question_cards_yes_no_alt_buttons():
     bot.state.save_message(1, 1, "u", "Экзотика")
     bot.run_purchase(1, trigger="command")
 
-    q_cards = [(t, rm) for _, t, rm in api.sent if rm and "inline_keyboard" in rm]
+    q_cards = [(t, rm) for _, t, rm in api.sent
+               if rm and "inline_keyboard" in rm and not str(rm).startswith("{'inline_keyboard': [[{'text': 'Всё в наличии'")]
     assert len(q_cards) == 1
     text, rm = q_cards[0]
     assert "Вы просили: «Экзотика»" in text

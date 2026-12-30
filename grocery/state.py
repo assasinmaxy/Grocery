@@ -33,6 +33,8 @@ class State:
         c.execute("""CREATE TABLE IF NOT EXISTS reminders(
             chat_id INTEGER, run_date TEXT, kind TEXT, ts REAL,
             PRIMARY KEY(chat_id, run_date, kind))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS kv(
+            chat_id INTEGER, key TEXT, value TEXT, PRIMARY KEY(chat_id, key))""")
         # migrate existing preflights table if run_date column missing
         cols = {r[1] for r in c.execute("PRAGMA table_info(preflights)").fetchall()}
         if "run_date" not in cols:
@@ -128,6 +130,26 @@ class State:
         )
         self.conn.commit()
         return True
+
+    def set_kv(self, chat_id: int, key: str, value):
+        self.conn.execute(
+            "INSERT INTO kv(chat_id,key,value) VALUES(?,?,?) ON CONFLICT(chat_id,key) DO UPDATE SET value=excluded.value",
+            (chat_id, key, json.dumps(value, ensure_ascii=False)),
+        )
+        self.conn.commit()
+
+    def get_kv(self, chat_id: int, key: str, default=None):
+        row = self.conn.execute("SELECT value FROM kv WHERE chat_id=? AND key=?", (chat_id, key)).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row[0])
+        except Exception:
+            return default
+
+    def del_kv(self, chat_id: int, key: str):
+        self.conn.execute("DELETE FROM kv WHERE chat_id=? AND key=?", (chat_id, key))
+        self.conn.commit()
 
     def chat_ids(self):
         rows = self.conn.execute("SELECT DISTINCT chat_id FROM messages UNION SELECT DISTINCT chat_id FROM runs").fetchall()

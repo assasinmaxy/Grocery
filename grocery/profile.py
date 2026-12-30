@@ -18,6 +18,7 @@ DEFAULT_PROFILE = {
     "question_level": "all",
     "schedule": {"days": ["wed", "sat"], "time": "14:30"},
     "address": None,
+    "lenta_banned_stores": [],
     "manifest": [{"item": "365 дней", "level": "forbidden"}],
     "profile_message_id": None,
     "profile_file_id": None,

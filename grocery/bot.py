@@ -659,21 +659,80 @@ class GroceryBot:
         cur = p.get("address") or "не задан"
         fmt = (p.get("lenta_format") or "super").lower()
         fmt_label = "Гипер Лента" if fmt == "hyper" else "Супер Лента"
+        banned = p.get("lenta_banned_stores") or []
+        hub = p.get("lenta_active_hub") or {}
+        hub_line = ""
+        if hub.get("label") and hub.get("address"):
+            hub_line = f"Магазин: {hub.get('label')} ({hub.get('address')})\n"
         rows = [
             [{"text": "Ввести адрес доставки", "callback_data": "ask:address"}],
             [{"text": f"{'[x]' if fmt == 'hyper' else '[ ]'} Гипер Лента", "callback_data": "lenta_fmt:hyper"},
              {"text": f"{'[x]' if fmt == 'super' else '[ ]'} Супер Лента", "callback_data": "lenta_fmt:super"}],
+            [{"text": f"Стоп-лист магазинов ({len(banned)}/5)", "callback_data": "lenta_ban:show"}],
             self._back_row("menu:shops"),
         ]
-        return self._render(
-            chat_id,
+        text = (
             f"Лента — доставка\n"
             f"Адрес доставки: {cur}\n"
             f"Формат магазина: {fmt_label}\n"
-            "Конкретный магазин Лента выбирает сама при оформлении.",
-            {"inline_keyboard": rows},
-            edit_message_id,
+            + hub_line +
+            "Конкретный магазин Лента выбирает сама при оформлении."
         )
+        return self._render(chat_id, text, {"inline_keyboard": rows}, edit_message_id)
+
+    # ---------- Lenta banned stores (stop-list) ----------
+    LENTA_BAN_MAX = 5
+
+    def _add_lenta_banned(self, chat_id: int, p: dict, hub: dict):
+        """Add a Lenta store to the chat stop-list (max 5, oldest evicted first)."""
+        items = list(p.get("lenta_banned_stores") or [])
+        sid = hub.get("store_id")
+        items = [x for x in items if x.get("store_id") != sid]  # re-add moves it to the end
+        items.append({"store_id": sid, "name": hub.get("name") or hub.get("label") or "",
+                      "address": hub.get("address") or "", "ts": time.time()})
+        warn = ""
+        while len(items) > self.LENTA_BAN_MAX:
+            old = items.pop(0)
+            warn = f"Стоп-лист превысил {self.LENTA_BAN_MAX} магазинов — исключён самый давний: {old.get('name') or old.get('store_id')}."
+            self.audit.log("lenta_ban_evict", {"store_id": old.get("store_id"), "name": old.get("name")}, chat_id=chat_id)
+        p["lenta_banned_stores"] = items
+        self.audit.log("lenta_ban_add", {"store_id": sid, "name": hub.get("name")}, chat_id=chat_id)
+        if warn:
+            self.send(chat_id, warn)
+        return warn
+
+    def _remove_lenta_banned(self, chat_id: int, p: dict, sid):
+        items = [x for x in (p.get("lenta_banned_stores") or []) if str(x.get("store_id")) != str(sid)]
+        p["lenta_banned_stores"] = items
+        p.pop("lenta_active_hub", None)
+        p.pop("lenta_store_id", None)
+        self.save_profile(chat_id, p)
+        self.audit.log("lenta_ban_remove", {"store_id": sid}, chat_id=chat_id)
+
+    def show_lenta_banned(self, chat_id: int, edit_message_id: int | None = None):
+        p = self.profile(chat_id)
+        items = p.get("lenta_banned_stores") or []
+        rows = []
+        for it in items:
+            label = (it.get("name") or f"Магазин {it.get('store_id')}")[:40]
+            addr = (it.get("address") or "").strip()
+            text = f"{label} — {addr}" if addr else label
+            rows.append([{"text": text[:64], "callback_data": f"lenta_ban:del:{it.get('store_id')}"}])
+        rows.append(self._back_row("menu:shop_lenta"))
+        if not items:
+            body = "Стоп-лист магазинов Ленты пуст.\nМагазин попадает сюда, если в его корзине нашлись отсутствующие товары."
+        else:
+            body = "Стоп-лист магазинов Ленты (нажмите на магазин, чтобы удалить из стоп-листа):"
+        return self._render(chat_id, body, {"inline_keyboard": rows}, edit_message_id)
+
+    def _rebuild_after_ban(self, chat_id: int, wishes: list):
+        """Re-run the purchase with the banned hub (falls back to the next nearest store)."""
+        from .parsing import Wish
+        ws = [Wish(**{k: v for k, v in d.items() if k in Wish.__dataclass_fields__}) for d in (wishes or [])]
+        if not ws:
+            self.send(chat_id, "Список продуктов пуст — нечего пересобирать.")
+            return
+        self._run_with_wishes(chat_id, ws, trigger="rebuild")
 
     def _ack_callback(self, cq: dict):
         """Best-effort answerCallbackQuery: a network error here must never break the handler."""
@@ -834,6 +893,43 @@ class GroceryBot:
             self.save_profile(chat_id, p)
             self.show_address(chat_id, edit_message_id=mid)
             return
+        if data.startswith("lenta_check:"):
+            act = data.split(":", 1)[1].strip()
+            pend = self.pending.pop(chat_id, None) or {}
+            self._delete_message(chat_id, mid)
+            if act == "ok":
+                self.audit.log("lenta_stock_ok", {}, chat_id=chat_id)
+                self.send(chat_id, "Отлично, корзина Ленты оставлена как есть.")
+                return
+            # "Есть отсутствующие" -> ban current hub and rebuild the cart with another one
+            p = self.profile(chat_id)
+            hub = p.get("lenta_active_hub") or {}
+            sid = hub.get("store_id")
+            if sid is None:
+                sid = self.providers.get("lenta").store_id if self.providers.get("lenta") else None
+            if sid is not None:
+                self._add_lenta_banned(chat_id, p, {"store_id": int(sid),
+                                                    "name": hub.get("label") or f"Магазин {sid}",
+                                                    "address": hub.get("address") or ""})
+            p.pop("lenta_store_id", None)
+            p.pop("lenta_active_hub", None)
+            self.save_profile(chat_id, p)
+            wishes = pend.get("wishes") or []
+            self.send(chat_id, "Понял. Этот магазин добавлен в стоп-лист — собираю корзину заново с другим гипером…")
+            self._rebuild_after_ban(chat_id, wishes)
+            return
+        if data.startswith("lenta_ban:"):
+            act = data.split(":", 1)[1].strip()
+            p = self.profile(chat_id)
+            if act == "show":
+                self.show_lenta_banned(chat_id, edit_message_id=mid)
+                return
+            if act.startswith("del:"):
+                sid = act.split(":", 1)[1]
+                self._remove_lenta_banned(chat_id, p, sid)
+                self.show_lenta_banned(chat_id, edit_message_id=mid)
+                return
+            return
         if data.startswith("ask:"):
             self._start_input_prompt(chat_id, data.split(":", 1)[1], menu_message_id=mid)
             return
@@ -915,6 +1011,8 @@ class GroceryBot:
             p.pop("lenta_lon", None)
             p.pop("lenta_store_id", None)
             p.pop("lenta_hub_name", None)
+            p.pop("lenta_active_hub", None)
+            p["lenta_banned_stores"] = []
             coords = geocode_address(arg)
             if coords:
                 p["lenta_lat"], p["lenta_lon"] = coords
@@ -1122,6 +1220,8 @@ class GroceryBot:
                 p.pop("lenta_lon", None)
                 p.pop("lenta_store_id", None)
                 p.pop("lenta_hub_name", None)
+                p.pop("lenta_active_hub", None)
+                p["lenta_banned_stores"] = []
                 coords = geocode_address(value)
                 if coords:
                     p["lenta_lat"], p["lenta_lon"] = coords
@@ -1319,11 +1419,14 @@ class GroceryBot:
             store_id = p.get("lenta_store_id")
             # No manual store pick anymore: resolve the nearest store of the chosen
             # format for the delivery address (Lenta decides the actual store itself).
+            ban_ids = [b.get("store_id") for b in (p.get("lenta_banned_stores") or []) if b.get("store_id")]
             if store_id is None and lat is not None and lon is not None and hasattr(lenta, "nearest_store"):
                 try:
-                    hub = lenta.nearest_store(lat, lon, fmt=fmt, city=infer_city(p.get("address") or ""))
+                    hub = lenta.nearest_store(lat, lon, fmt=fmt, city=infer_city(p.get("address") or ""),
+                                              banned_ids=ban_ids)
                     if hub:
                         store_id = hub.get("store_id")
+                        p["lenta_active_hub"] = hub
                 except Exception:
                     traceback.print_exc()
             lenta.set_location(store_id=store_id, latitude=lat, longitude=lon)
@@ -1861,6 +1964,15 @@ class GroceryBot:
         self.last_cart[chat_id] = {"items": [{"name": it.get("name"), "key": it.get("key"), "id": it.get("id"),
                                                "q": it.get("q"), "price": it.get("price")} for sid in picks for it in picks[sid]],
                                     "wishes": [w.to_dict() if hasattr(w, "to_dict") else dict(w.__dict__) for w in wishes]}
+        # Ask the user whether all Lenta items are in stock (Lenta website may pick
+        # another hub than the one MCP gave us -> some SKUs can be "закончился").
+        if any(sid == "lenta" for sid, _u, _t in links):
+            kb = {"inline_keyboard": [[
+                {"text": "Всё в наличии", "callback_data": "lenta_check:ok"},
+                {"text": "Есть отсутствующие", "callback_data": "lenta_check:missing"},
+            ]]}
+            self.pending[chat_id] = {"kind": "lenta_check", "wishes": [w.to_dict() if hasattr(w, "to_dict") else dict(w.__dict__) for w in wishes]}
+            self.send(chat_id, "В корзине Ленты всё есть в наличии или часть товаров отмечена как «закончился»?", reply_markup=kb)
 
     def build_question_items(self, chat_id: int, wishes, picks, alternatives_by_key: Optional[Dict[str, List[dict]]] = None) -> List[dict]:
         """Build structured clarification cards for inline Да / Нет / Замена buttons."""
@@ -2173,7 +2285,11 @@ class GroceryBot:
                     fmt = (prof.get("lenta_format") or "super").lower()
                     fmt_label = "Гипер Лента" if fmt == "hyper" else "Супер Лента"
                     addr = (prof.get("address") or "").strip()
-                    if addr:
+                    hub = prof.get("lenta_active_hub") or {}
+                    hub_addr = (hub.get("address") or "").strip()
+                    if hub_addr:
+                        lines.append(_html.escape(f"Доставка: {fmt_label}, {addr}. Магазин: {hub_addr}."))
+                    elif addr:
                         lines.append(_html.escape(f"Доставка: {fmt_label}, {addr}."))
                     else:
                         lines.append(_html.escape("Адрес доставки не задан — укажите его в Настройках."))

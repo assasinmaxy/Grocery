@@ -790,3 +790,122 @@ def test_geocode_prefers_building_over_street(monkeypatch):
 
     monkeypatch.setattr("grocery.stores.lenta.urllib.request.urlopen", street_only)
     assert geocode_address("Москва, Несуществующая улица 999") is None
+
+
+def test_lenta_ban_list_max_five_and_fifo_evict():
+    from grocery.bot import GroceryBot
+
+    api = _MiniAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    p = bot.profile(1)
+    for i in range(5):
+        bot._add_lenta_banned(1, p, {"store_id": 100 + i, "name": f"Гипер {i}", "address": f"адрес {i}"})
+    assert [b["store_id"] for b in p["lenta_banned_stores"]] == [100, 101, 102, 103, 104]
+    # 6th evicts the oldest (100)
+    bot._add_lenta_banned(1, p, {"store_id": 105, "name": "Гипер 5", "address": "адрес 5"})
+    ids = [b["store_id"] for b in p["lenta_banned_stores"]]
+    assert len(ids) == 5 and 100 not in ids and ids[-1] == 105
+    assert any("самый давний" in str(e[1]) for e in api.sent)
+
+
+def test_lenta_ban_remove_and_show():
+    from grocery.bot import GroceryBot
+
+    class _API2:
+        def __init__(self):
+            self.sent = []
+            self.edited = []
+
+        def call_json(self, method, params=None):
+            params = params or {}
+            if method == "editMessageText":
+                self.edited.append((params.get("chat_id"), params.get("text", ""), params.get("reply_markup")))
+            return {"ok": True, "result": {"message_id": params.get("message_id", 1)}}
+
+        def send_message(self, chat_id, text, **kw):
+            self.sent.append((chat_id, text, kw.get("reply_markup")))
+            return {"ok": True, "result": {"message_id": 9}}
+
+        def get_chat(self, chat_id):
+            return {}
+
+    api = _API2()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    p = bot.profile(1)
+    bot._add_lenta_banned(1, p, {"store_id": 293, "name": "Гипер Лента", "address": "Дмитровское 116Д"})
+    bot.show_lenta_banned(1, 10)
+    kb = api.edited[-1][2]
+    cbs = [b["callback_data"] for row in kb["inline_keyboard"] for b in row]
+    assert "lenta_ban:del:293" in cbs
+    bot.handle_callback({"id": "c1", "data": "lenta_ban:del:293", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["lenta_banned_stores"] == []
+
+
+def test_lenta_check_ok_and_missing_ban_current_hub():
+    from grocery.bot import GroceryBot
+
+    class _API2:
+        def __init__(self):
+            self.sent = []
+            self.edited = []
+
+        def call_json(self, method, params=None):
+            params = params or {}
+            if method == "editMessageText":
+                self.edited.append((params.get("chat_id"), params.get("text", ""), params.get("reply_markup")))
+            return {"ok": True, "result": {"message_id": params.get("message_id", 1)}}
+
+        def send_message(self, chat_id, text, **kw):
+            self.sent.append((chat_id, text, kw.get("reply_markup")))
+            return {"ok": True, "result": {"message_id": 9}}
+
+        def get_chat(self, chat_id):
+            return {}
+
+    api = _API2()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    p = bot.profile(1)
+    p["lenta_active_hub"] = {"store_id": 293, "label": "Гипер Лента Дмитровское 116Д", "address": "ш. Дмитровское, 116Д"}
+    bot.pending[1] = {"kind": "lenta_check", "wishes": []}
+    # "Всё в наличии" -> nothing changes
+    bot.handle_callback({"id": "c1", "data": "lenta_check:ok", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert not bot.profile(1).get("lenta_banned_stores")
+
+    # "Есть отсутствующие" -> current hub added to stop-list
+    bot.pending[1] = {"kind": "lenta_check", "wishes": [{"name": "сыр", "text": "сыр"}]}
+    bot.handle_callback({"id": "c2", "data": "lenta_check:missing", "message": {"chat": {"id": 1}, "message_id": 10}})
+    banned = bot.profile(1)["lenta_banned_stores"]
+    assert [b["store_id"] for b in banned] == [293]
+    assert any("стоп-лист" in str(e[1]).lower() for e in api.sent)
+
+
+def test_lenta_banned_store_skipped_by_nearest_store():
+    from grocery.stores.lenta import LentaProvider
+
+    stores = [
+        {"id": "1634", "type": "hypermarket", "address": "Головинское", "latitude": 55.8402, "longitude": 37.4920},
+        {"id": "0293", "type": "hypermarket", "address": "Дмитровское 116Д", "latitude": 55.9016, "longitude": 37.5473},
+    ]
+
+    class FakeClient:
+        def call_tool(self, tool, args):
+            if tool == "storefront_resolve_store":
+                if args.get("storeCode"):
+                    code = int(args["storeCode"])
+                    return {"data": {"hubs": [{"storeId": code, "format": "hyper", "address": "x"}]}}
+                return {"data": {"hubs": [{"storeId": 1634, "format": "hyper", "address": "Головинское", "distance": 4026}]}}
+            if tool == "storefront_stores_list":
+                return {"data": {"total": 2, "items": stores}}
+            return {"data": {}}
+
+    lp = LentaProvider()
+    lp.client = FakeClient()
+    # nothing banned -> MCP hub 1634
+    h1 = lp.nearest_store(55.8606, 37.5452, fmt="hyper", city="Москва")
+    assert h1["store_id"] == 1634
+    # 1634 banned -> next nearest hyper 293 (Dmitrovskoye, ~4.5 km vs 4.0)
+    h2 = lp.nearest_store(55.8606, 37.5452, fmt="hyper", city="Москва", banned_ids=[1634])
+    assert h2["store_id"] == 293
+    # both banned -> fall back to MCP hub anyway (no other option)
+    h3 = lp.nearest_store(55.8606, 37.5452, fmt="hyper", city="Москва", banned_ids=[1634, 293])
+    assert h3["store_id"] == 1634
