@@ -2164,6 +2164,7 @@ class GroceryBot:
 
     def send_run(self, chat_id, links, warnings, mode, total, trigger):
         import html as _html
+        from .app_links import wrap_store_link
         # Always keep the settings hint as the very last line in italics.
         hint_text = "Количество вопросов можно уменьшить в Настройках."
         w_list = [w for w in (warnings or []) if str(w).strip() != hint_text]
@@ -2171,7 +2172,8 @@ class GroceryBot:
         lines = []
         if links:
             for sid, url, t in links:
-                lines.append(_html.escape(f"{self.providers[sid].name}: {t:.0f} ₽ — {url}"))
+                smart = wrap_store_link(sid, url)
+                lines.append(_html.escape(f"{self.providers[sid].name}: {t:.0f} ₽ — {smart}"))
         if w_list:
             if lines:
                 lines.append("")
@@ -2217,6 +2219,7 @@ class GroceryBot:
                 self.run_purchase(chat_id, trigger="schedule")
 
     def _format_favorite_card(self, best: dict) -> str:
+        from .app_links import wrap_store_link
         price = float(best.get("price") or 0)
         qty = int(best.get("q") or 1)
         total = price * qty
@@ -2224,7 +2227,7 @@ class GroceryBot:
         return (
             f"Самый дорогой товар в корзине ВкусВилла:\n"
             f"{best.get('name')} — {price:g} ₽ × {qty} = {total:g} ₽\n"
-            f"Назначьте его любимым: {url}"
+            f"Назначьте его любимым: {wrap_store_link(best.get('store') or 'vkusvill', url)}"
         )
 
     def _favorite_keyboard(self) -> dict:

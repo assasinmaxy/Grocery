@@ -222,20 +222,40 @@ class OAuthManager:
 
 
 def make_callback_server(manager: OAuthManager, port: int = DEFAULT_CALLBACK_PORT, host: str = "0.0.0.0"):
-    """Small HTTP server that accepts GET /callback?code=...&state=... and returns HTML."""
+    """Small HTTP server that accepts GET /callback?code=...&state=... and returns HTML.
+
+    Also serves GET /go?store=<id>&u=<url> — smart link that opens the store app
+    when installed, else opens the original website URL.
+    """
     result: Dict[str, Optional[dict]] = {"last": None}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
+        def _send_html(self, status: int, body: str):
+            data = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_GET(self):
             parsed = urllib.parse.urlparse(self.path)
+            qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+            if parsed.path in ("/go", "/open"):
+                from .app_links import extract_go_target, render_go_page
+                target = extract_go_target(qs.get("store", ""), qs.get("u", ""))
+                if not target:
+                    self._send_html(400, "<h2>Некорректная ссылка</h2>")
+                    return
+                self._send_html(200, render_go_page(qs.get("store", ""), target))
+                return
             if parsed.path not in ("/callback", "/", "/oauth/callback"):
                 self.send_response(404)
                 self.end_headers()
                 return
-            qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
             res = manager.handle_callback(qs)
             result["last"] = res
             ok = bool(res and res.get("ok"))
@@ -244,12 +264,7 @@ def make_callback_server(manager: OAuthManager, port: int = DEFAULT_CALLBACK_POR
                        if ok else
                        f"<h2>Ошибка ❌</h2><p>Не удалось завершить вход: {res}</p>")
                     + "</body></html>")
-            data = body.encode("utf-8")
-            self.send_response(200 if ok else 400)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            self._send_html(200 if ok else 400, body)
 
     server = ThreadingHTTPServer((host, port), Handler)
     t = threading.Thread(target=server.serve_forever, daemon=True)
