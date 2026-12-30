@@ -123,7 +123,7 @@ def test_accounts_connect_vkusvill_and_lenta():
     assert "авторизация не требуется" in api.all_texts()[-1].lower()
 
     bot.cmd(1, {}, "/accounts connect")
-    assert "Аккаунты магазинов" in api.all_texts()[-1]
+    assert "ВкусВилл — аккаунт" in api.all_texts()[-1]
 
 
 def test_preflight_sends_link_and_records():

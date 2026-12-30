@@ -252,9 +252,9 @@ def test_bot_accounts_set_bad_args():
                      providers={"vkusvill": SeqProvider("vkusvill", "ВкусВилл", {}),
                                 "lenta": SeqProvider("lenta", "Лента", {})})
     bot.cmd(1, {}, "/accounts set vkusvill onlyid")
-    assert "Аккаунты магазинов" in api.all_texts()[-1]
+    assert "ВкусВилл — аккаунт" in api.all_texts()[-1]
     bot.cmd(1, {}, "/accounts set unknown a b")
-    assert "Аккаунты магазинов" in api.all_texts()[-1]
+    assert "ВкусВилл — аккаунт" in api.all_texts()[-1]
 
 
 def test_bot_accounts_status_shows_secrets_line():

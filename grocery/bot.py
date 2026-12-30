@@ -415,16 +415,14 @@ class GroceryBot:
             "- «Манифест предпочтений» — просмотр, добавление и удаление приоритетных и запрещённых продуктов.\n"
             "- «Очистить список продуктов» удаляет только накопленные пожелания; настройки и аккаунты сохраняются.\n\n"
             "Раздел «Настройки»:\n"
-            "- Магазины — включить или выключить ВкусВилл и Ленту.\n"
+            "- Настройки магазинов — включить/выключить магазины, аккаунт ВкусВилла (ключи и вход) и выбор магазина Ленты (адрес доставки и ближайший магазин).\n"
             "- Приоритет магазинов — выбрать основной магазин.\n"
             "- Бюджет — лимит на закупку (при превышении бот предупредит, но корзину соберёт).\n"
             "- Порог разделения корзин — сумма, выше которой заказ может делиться между магазинами.\n"
             "- Разница для разделения — минимальная разница между корзинами, чтобы имело смысл делить заказ.\n"
             "- Минимум корзины при разделении — нижняя граница суммы для каждого магазина.\n"
             "- Расписание — дни и время автоматической сборки.\n"
-            "- Уровень вопросов — сколько уточнений задавать (все, важные, критичные).\n"
-            "- Адрес доставки — ввод адреса и выбор ближайшего магазина Ленты (5 Супер Лент и 2 Гипер Ленты).\n"
-            "- Аккаунты магазинов — подключение ВкусВилла (ключи и вход через браузер); Лента работает анонимно."
+            "- Уровень вопросов — сколько уточнений задавать (все, важные, критичные)."
         )
 
     def show_help(self, chat_id: int, edit_message_id: int | None = None):
@@ -457,7 +455,7 @@ class GroceryBot:
 
     def settings_keyboard(self, chat_id: int):
         rows = [
-            [{"text": "Магазины", "callback_data": "menu:stores"}],
+            [{"text": "Настройки магазинов", "callback_data": "menu:shops"}],
             [{"text": "Приоритет магазинов", "callback_data": "menu:priority"}],
             [{"text": "Бюджет", "callback_data": "menu:budget"}],
             [{"text": "Порог разделения корзин", "callback_data": "menu:threshold"}],
@@ -465,8 +463,6 @@ class GroceryBot:
             [{"text": "Минимум корзины при разделении", "callback_data": "menu:balance"}],
             [{"text": "Расписание", "callback_data": "menu:triggers"}],
             [{"text": "Уровень вопросов", "callback_data": "menu:questions"}],
-            [{"text": "Адрес доставки", "callback_data": "menu:address"}],
-            [{"text": "Аккаунты магазинов", "callback_data": "menu:accounts"}],
             self._back_row("menu:main"),
         ]
         return {"inline_keyboard": rows}
@@ -476,6 +472,35 @@ class GroceryBot:
 
     def show_profile(self, chat_id: int, edit_message_id: int | None = None):
         return self.show_settings(chat_id, edit_message_id)
+
+    # ---------- unified store settings ----------
+    def show_shops(self, chat_id: int, edit_message_id: int | None = None):
+        """Combined store settings: enabled stores + per-store sections (VkusVill, Lenta)."""
+        p = self.profile(chat_id)
+        vv_on = "включён" if "vkusvill" in p.get("stores", []) else "выключен"
+        vv_acc = "вход выполнен" if self.oauth.is_authorized(chat_id) else "вход не выполнен"
+        hub = p.get("lenta_hub_name") or "не выбран"
+        addr = p.get("address") or "не задан"
+        rows = []
+        for s in self.providers:
+            rows.append([{"text": f"{'[x]' if s in p['stores'] else '[ ]'} {self.providers[s].name}",
+                          "callback_data": f"store:{s}"}])
+        rows.append([{"text": "ВкусВилл: аккаунт", "callback_data": "menu:shop_vv"}])
+        rows.append([{"text": "Лента: магазин по адресу", "callback_data": "menu:shop_lenta"}])
+        rows.append(self._back_row("menu:settings"))
+        text = (
+            "Настройки магазинов\n"
+            f"ВкусВилл: {vv_on}, {vv_acc}\n"
+            f"Лента: магазин — {hub}\n"
+            f"Адрес доставки: {addr}"
+        )
+        return self._render(chat_id, text, {"inline_keyboard": rows}, edit_message_id)
+
+    def show_shop_vv(self, chat_id: int, edit_message_id: int | None = None):
+        return self.show_accounts(chat_id, edit_message_id)
+
+    def show_shop_lenta(self, chat_id: int, edit_message_id: int | None = None):
+        return self.show_address(chat_id, edit_message_id)
 
     # ---------- submenus ----------
     def show_stores(self, chat_id: int, edit_message_id: int | None = None):
@@ -657,13 +682,13 @@ class GroceryBot:
         rows = [
             [{"text": "Ввести адрес", "callback_data": "ask:address"}],
             [{"text": "Выбрать магазин Ленты", "callback_data": "addr:pick_lenta"}],
-            self._back_row("menu:settings"),
+            self._back_row("menu:shops"),
         ]
         return self._render(
             chat_id,
+            f"Лента — магазин по адресу\n"
             f"Адрес доставки: {cur}\n"
-            f"Магазин Ленты: {hub_name}\n"
-            "Для точного наличия во ВкусВилле укажите адрес в ЛК ВкусВилла.",
+            f"Магазин Ленты: {hub_name}",
             {"inline_keyboard": rows},
             edit_message_id,
         )
@@ -673,18 +698,18 @@ class GroceryBot:
         address = (p.get("address") or "").strip()
         prov = self.providers.get("lenta")
         if not prov or not hasattr(prov, "resolve_hubs"):
-            return self.show_info(chat_id, "Выбор магазина Ленты недоступен.", edit_message_id=edit_message_id, back="menu:address")
+            return self.show_info(chat_id, "Выбор магазина Ленты недоступен.", edit_message_id=edit_message_id, back="menu:shop_lenta")
         lat, lon = p.get("lenta_lat"), p.get("lenta_lon")
         if lat is None or lon is None:
             if not address:
-                return self.show_info(chat_id, "Сначала введите адрес доставки.", edit_message_id=edit_message_id, back="menu:address")
+                return self.show_info(chat_id, "Сначала введите адрес доставки.", edit_message_id=edit_message_id, back="menu:shop_lenta")
             coords = geocode_address(address)
             if not coords:
                 return self.show_info(
                     chat_id,
                     "Не удалось определить координаты по этому адресу. Уточните адрес (город, улица, дом).",
                     edit_message_id=edit_message_id,
-                    back="menu:address",
+                    back="menu:shop_lenta",
                 )
             lat, lon = coords
             p["lenta_lat"], p["lenta_lon"] = lat, lon
@@ -710,7 +735,7 @@ class GroceryBot:
               "callback_data": f"lenta_hub:{h['store_id']}"}]
             for h in hubs
         ]
-        rows.append(self._back_row("menu:address"))
+        rows.append(self._back_row("menu:shop_lenta"))
         return self._render(
             chat_id,
             f"Ближайшие магазины Ленты для адреса «{address or 'координаты чата'}».\nВыберите подходящий:",
@@ -750,7 +775,7 @@ class GroceryBot:
                 self.save_profile(chat_id, p)
                 self.show_accounts(chat_id, mid)
             elif action == "vk_help":
-                self.show_info(chat_id, self.accounts_help_text(), edit_message_id=mid, back="menu:accounts")
+                self.show_info(chat_id, self.accounts_help_text(), edit_message_id=mid, back="menu:shop_vv")
             elif action == "refresh":
                 self.show_accounts(chat_id, mid)
             return
@@ -768,6 +793,13 @@ class GroceryBot:
                 self._delete_message(chat_id, mid)
                 self._last_menu_msg.pop(chat_id, None)
                 self.run_favorite_pick(chat_id)
+            elif action in ("shops", "shop_vv", "accounts", "shop_lenta", "address", "adres"):
+                if action == "shop_vv":
+                    self.show_shop_vv(chat_id, mid)
+                elif action in ("shop_lenta", "address", "adres"):
+                    self.show_shop_lenta(chat_id, mid)
+                else:
+                    self.show_shops(chat_id, mid)
             elif action in ("stores", "magaziny"):
                 self.show_stores(chat_id, mid)
             elif action in ("priority", "prioritet"):
@@ -786,10 +818,6 @@ class GroceryBot:
                 self.show_questions(chat_id, mid)
             elif action == "manifest":
                 self.show_manifest(chat_id, mid)
-            elif action in ("address", "adres"):
-                self.show_address(chat_id, mid)
-            elif action == "accounts":
-                self.show_accounts(chat_id, mid)
             elif action in ("settings",):
                 self.show_settings(chat_id, mid)
             elif action in ("reset", "sbros"):
@@ -943,7 +971,7 @@ class GroceryBot:
     def _start_input_prompt(self, chat_id: int, kind: str, menu_message_id: int | None = None):
         self._cleanup_setup(chat_id)
         prompts = {
-            "address": ("Пришлите адрес доставки отдельным сообщением (например: Москва, ул. Ленина, 1).", "menu:address"),
+            "address": ("Пришлите адрес доставки отдельным сообщением (например: Москва, ул. Ленина, 1).", "menu:shop_lenta"),
             "budget": ("Пришлите сумму бюджета в рублях отдельным сообщением (например: 6000).", "menu:budget"),
             "threshold": ("Пришлите порог разделения на несколько корзин в рублях отдельным сообщением (например: 3500).", "menu:threshold"),
             "diff": ("Пришлите разницу сумм для разделения корзин в рублях отдельным сообщением (например: 300).", "menu:diff"),
@@ -1028,7 +1056,7 @@ class GroceryBot:
     def cmd_accounts(self, chat_id: int, arg: str):
         parts = (arg or "").strip().lower().split()
         if parts and parts[0] in ("help", "помощь", "справка", "?"):
-            self.show_info(chat_id, self.accounts_help_text(), back="menu:accounts")
+            self.show_info(chat_id, self.accounts_help_text(), back="menu:shop_vv")
             return
         if parts and parts[0] in ("set", "задать", "секрет", "secrets"):
             toks0 = (arg or "").strip().split(None, 2)
@@ -1047,7 +1075,7 @@ class GroceryBot:
             raw = (arg or "").strip()
             raw = raw.split(None, 1)[1] if " " in raw else ""
             res = self._oauth_accept_code(chat_id, raw)
-            self.show_info(chat_id, res, back="menu:accounts")
+            self.show_info(chat_id, res, back="menu:shop_vv")
             return
         if parts and parts[0] in ("connect", "подключить"):
             store = parts[1] if len(parts) > 1 else ""
@@ -1055,7 +1083,7 @@ class GroceryBot:
                 self._vk_start_login(chat_id)
                 return
             if store in ("lenta", "лента"):
-                self.show_info(chat_id, "Лента работает анонимно — авторизация не требуется.", back="menu:accounts")
+                self.show_info(chat_id, "Лента работает анонимно — авторизация не требуется.", back="menu:shop_lenta")
                 return
         self.show_accounts(chat_id)
 
@@ -1075,13 +1103,13 @@ class GroceryBot:
         rows.append([{"text": "Как подключить", "callback_data": "acc:vk_help"},
                      ])
         rows.append([{"text": "Обновить", "callback_data": "acc:refresh"}])
-        rows.append(self._back_row("menu:settings"))
+        rows.append(self._back_row("menu:shops"))
         return {"inline_keyboard": rows}
 
     def accounts_status_text(self, chat_id: int) -> str:
         p = self.profile(chat_id)
         oa = p.get("oauth") or {}
-        lines = ["Аккаунты магазинов:"]
+        lines = ["ВкусВилл — аккаунт:"]
         if oa.get("client_id") and oa.get("client_secret"):
             lines.append("• ВкусВилл: ключи сохранены (в этом чате), "
                          f"вход {'выполнен' if self.oauth.is_authorized(chat_id) else 'не выполнен'}")
@@ -1098,12 +1126,12 @@ class GroceryBot:
         try:
             started = self.oauth.start_auth(chat_id)
         except Exception as e:
-            self.show_info(chat_id, f"Не удалось начать вход: {e}", edit_message_id=edit_message_id, back="menu:accounts")
+            self.show_info(chat_id, f"Не удалось начать вход: {e}", edit_message_id=edit_message_id, back="menu:shop_vv")
             return
         kb = {"inline_keyboard": [
             [{"text": "Войти во ВкусВилл", "url": started["url"]}],
             [{"text": "Обновить статус", "callback_data": "acc:refresh"}],
-            self._back_row("menu:accounts"),
+            self._back_row("menu:shop_vv"),
         ]}
         self._render(
             chat_id,
@@ -1114,7 +1142,7 @@ class GroceryBot:
     def cmd_vkusvill_setup(self, chat_id: int, back_message_id: int | None = None):
         """Start the step-by-step OAuth credentials dialog (client_id, then secret)."""
         self._cleanup_setup(chat_id)
-        kb = {"inline_keyboard": [[{"text": "Отмена", "callback_data": "menu:accounts"}]]}
+        kb = {"inline_keyboard": [[{"text": "Отмена", "callback_data": "menu:shop_vv"}]]}
         res = self._render(
             chat_id,
             "Шаг 1 из 2. Пришлите client_id отдельным сообщением.\n\n"
@@ -1138,7 +1166,7 @@ class GroceryBot:
             self._delete_message(chat_id, user_mid)
             st["client_id"] = value
             st["step"] = "secret"
-            kb = {"inline_keyboard": [[{"text": "Отмена", "callback_data": "menu:accounts"}]]}
+            kb = {"inline_keyboard": [[{"text": "Отмена", "callback_data": "menu:shop_vv"}]]}
             res = self._render(
                 chat_id,
                 "Шаг 2 из 2. Пришлите client_secret отдельным сообщением.\n"
@@ -1164,7 +1192,7 @@ class GroceryBot:
             else:
                 kb = {"inline_keyboard": [
                     [{"text": "Повторить ввод ключей", "callback_data": "acc:vk_keys"}],
-                    self._back_row("menu:accounts"),
+                    self._back_row("menu:shop_vv"),
                 ]}
                 self._render(chat_id, f"Ключи не подошли ({res.get('error')}). Проверьте client_id и client_secret.", kb)
             return

@@ -536,3 +536,50 @@ def test_run_warns_when_vkusvill_availability_unavailable():
     bot.state.save_message(1, 1, "u", "молоко")
     bot.run_purchase(1, trigger="command")
     assert any("наличие не проверено" in str(s) for s in api.sent), api.sent
+
+
+def test_unified_store_settings_navigation():
+    from grocery.bot import GroceryBot
+
+    class _API2:
+        def __init__(self):
+            self.edited = []
+            self.sent = []
+
+        def call_json(self, method, params=None):
+            params = params or {}
+            if method == "editMessageText":
+                self.edited.append((params.get("chat_id"), params.get("text", ""), params.get("reply_markup")))
+            return {"ok": True, "result": {"message_id": params.get("message_id", 1)}}
+
+        def send_message(self, chat_id, text, **kw):
+            self.sent.append((chat_id, text, kw.get("reply_markup")))
+            return {"ok": True, "result": {"message_id": 99}}
+
+        def get_chat(self, chat_id):
+            return {}
+
+    api = _API2()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    bot.show_settings(1, 10)
+    labels = [b["text"] for row in api.edited[-1][2]["inline_keyboard"] for b in row]
+    assert "Настройки магазинов" in labels
+    assert "Адрес доставки" not in labels and "Аккаунты магазинов" not in labels
+
+    bot.handle_callback({"id": "c1", "data": "menu:shops", "message": {"chat": {"id": 1}, "message_id": 10}})
+    text, kb = api.edited[-1][1], api.edited[-1][2]
+    assert "Настройки магазинов" in text and "ВкусВилл:" in text and "Лента:" in text
+    cbs = [b["callback_data"] for row in kb["inline_keyboard"] for b in row]
+    assert "menu:shop_vv" in cbs and "menu:shop_lenta" in cbs
+    assert "menu:settings" in cbs
+
+    bot.handle_callback({"id": "c2", "data": "menu:shop_vv", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert "ВкусВилл — аккаунт" in api.edited[-1][1]
+    vv_back = [b["callback_data"] for row in api.edited[-1][2]["inline_keyboard"] for b in row if b["text"] == "Назад"]
+    assert vv_back == ["menu:shops"]
+
+    bot.handle_callback({"id": "c3", "data": "menu:shop_lenta", "message": {"chat": {"id": 1}, "message_id": 10}})
+    lenta_text = api.edited[-1][1]
+    assert "Лента — магазин по адресу" in lenta_text and "Магазин Ленты:" in lenta_text
+    lenta_cbs = [b["callback_data"] for row in api.edited[-1][2]["inline_keyboard"] for b in row]
+    assert "ask:address" in lenta_cbs and "addr:pick_lenta" in lenta_cbs and "menu:shops" in lenta_cbs

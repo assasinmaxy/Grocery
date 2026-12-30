@@ -37,8 +37,8 @@ def test_menu_no_emojis_and_no_slash_prompts_anywhere():
 
 def test_every_submenu_has_back_button():
     bot, api, _, _ = _bot()
-    settings_submenus = ("stores", "priority", "budget", "threshold", "diff", "balance",
-                         "triggers", "questions", "address", "accounts")
+    settings_submenus = ("shops", "priority", "budget", "threshold", "diff", "balance",
+                         "triggers", "questions", "stores")
     for action in settings_submenus:
         bot.handle_callback({"id": "c", "data": f"menu:{action}", "message": {"chat": {"id": 1}, "message_id": 10}})
         kb = api.edited[-1][2]
@@ -46,6 +46,15 @@ def test_every_submenu_has_back_button():
         assert backs, f"{action} submenu has no Back button"
         bot.handle_callback({"id": "c2", "data": backs[0]["callback_data"], "message": {"chat": {"id": 1}, "message_id": 10}})
         assert "Настройки чата" in api.edited[-1][1]
+    # Store settings submenus return to the unified store settings section
+    bot.handle_callback({"id": "c3", "data": "menu:shop_vv", "message": {"chat": {"id": 1}, "message_id": 10}})
+    kb = api.edited[-1][2]
+    backs = [b for row in kb["inline_keyboard"] for b in row if b["text"] == "Назад"]
+    assert backs and backs[0]["callback_data"] == "menu:shops"
+    bot.handle_callback({"id": "c4", "data": "menu:shop_lenta", "message": {"chat": {"id": 1}, "message_id": 10}})
+    kb = api.edited[-1][2]
+    backs = [b for row in kb["inline_keyboard"] for b in row if b["text"] == "Назад"]
+    assert backs and backs[0]["callback_data"] == "menu:shops"
     for action in ("manifest", "settings", "help"):
         bot.handle_callback({"id": "c", "data": f"menu:{action}", "message": {"chat": {"id": 1}, "message_id": 10}})
         kb = api.edited[-1][2]
@@ -184,10 +193,18 @@ def test_diff_setting_and_all_buttons_present():
     bot, api, _, _ = _bot()
     kb = bot.settings_keyboard(1)
     labels = [b["text"] for row in kb["inline_keyboard"] for b in row]
-    for expected in ("Магазины", "Приоритет магазинов", "Бюджет", "Порог разделения корзин",
+    for expected in ("Настройки магазинов", "Приоритет магазинов", "Бюджет", "Порог разделения корзин",
                      "Разница для разделения", "Минимум корзины при разделении",
-                     "Расписание", "Уровень вопросов", "Адрес доставки", "Аккаунты магазинов", "Назад"):
+                     "Расписание", "Уровень вопросов", "Назад"):
         assert expected in labels, expected
+    # Unified store settings holds both stores: account and Lenta hub picker
+    bot.handle_callback({"id": "s", "data": "menu:shops", "message": {"chat": {"id": 1}, "message_id": 10}})
+    shops_kb = api.edited[-1][2]
+    shop_cbs = [b["callback_data"] for row in shops_kb["inline_keyboard"] for b in row]
+    assert "menu:shop_vv" in shop_cbs and "menu:shop_lenta" in shop_cbs
+    assert all(cb.startswith("store:") or cb in ("menu:shop_vv", "menu:shop_lenta", "menu:settings") for cb in shop_cbs)
+    shops_text = api.edited[-1][1]
+    assert "Настройки магазинов" in shops_text and "ВкусВилл:" in shops_text and "Лента:" in shops_text
     main_labels = [b["text"] for row in bot.menu_keyboard(1)["inline_keyboard"] for b in row]
     assert "Манифест предпочтений" in main_labels
     assert "Аккаунты магазинов" not in main_labels
@@ -285,6 +302,6 @@ def test_lenta_hub_selection_from_address(monkeypatch):
 def test_help_is_menu_manual():
     bot, api, _, _ = _bot()
     txt = bot.help_text()
-    for section in ("Инструкция по меню бота", "Собрать сейчас", "Настройки", "Аккаунты магазинов",
-                    "Очистить список продуктов", "Манифест предпочтений", "Адрес доставки"):
+    for section in ("Инструкция по меню бота", "Собрать сейчас", "Настройки", "Настройки магазинов",
+                    "Очистить список продуктов", "Манифест предпочтений", "аккаунт ВкусВилла"):
         assert section in txt, section
