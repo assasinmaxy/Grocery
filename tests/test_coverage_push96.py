@@ -1019,3 +1019,86 @@ def test_rebuild_deletes_previous_cart_link_and_status_and_reasks():
     assert [b["store_id"] for b in bot.profile(1)["lenta_banned_stores"]] == [1634]
     # And a third iteration is possible (question is pending again)
     assert (bot.pending.get(1) or {}).get("kind") == "lenta_check"
+
+
+def test_infer_city_handles_address_without_comma():
+    from grocery.stores.lenta import infer_city
+    # The real chat address has no comma after the city -> must still resolve to Москва
+    assert infer_city("Москва Ильменский проезд 14 корпус 3") == "Москва"
+    assert infer_city("Москва, Ильменский проезд 14к3") == "Москва"
+    assert infer_city("Санкт-Петербург, Невский 10") == "Санкт-Петербург"
+    assert infer_city("ул. Ленина 5") == "Москва"
+    assert infer_city("Казань, Баумана 1") == "Казань"
+
+
+def test_nearest_store_banned_chain_live_fallback(monkeypatch):
+    """Banned MCP hub must fall back to the next nearest store (not the same one again)."""
+    from grocery.stores.lenta import LentaProvider
+
+    stores = [
+        {"id": "0293", "type": "hypermarket", "address": "Дмитровское 116Д", "latitude": 55.9016, "longitude": 37.5473},
+        {"id": "0291", "type": "hypermarket", "address": "Бибиревская 10к2", "latitude": 55.8818, "longitude": 37.6030},
+        {"id": "1634", "type": "hypermarket", "address": "Головинское 5к1", "latitude": 55.8402, "longitude": 37.4920},
+    ]
+
+    class FakeClient:
+        def call_tool(self, tool, args):
+            if tool == "storefront_resolve_store":
+                if args.get("storeCode"):
+                    code = int(args["storeCode"])
+                    return {"data": {"hubs": [{"storeId": code, "format": "hyper", "address": "x"}]}}
+                return {"data": {"hubs": [{"storeId": 1634, "format": "hyper", "address": "Головинское", "distance": 4026}]}}
+            if tool == "storefront_stores_list":
+                if args.get("city") == "Москва":
+                    return {"data": {"total": 3, "items": stores}}
+                return {"data": {"total": 0, "items": []}}
+            return {"data": {}}
+
+    lp = LentaProvider()
+    lp.client = FakeClient()
+    # notice: city="Москва" — with the old buggy infer_city (address w/o comma) it was the whole address
+    h = lp.nearest_store(55.8607, 37.5453, fmt="hyper", city="Москва", banned_ids=[1634])
+    assert h["store_id"] in (291, 293) and h["store_id"] != 1634
+    # fallback also works when the passed city is unparseable garbage
+    h2 = lp.nearest_store(55.8607, 37.5453, fmt="hyper", city="Москва Ильменский проезд 14 корпус 3",
+                          banned_ids=[1634])
+    assert h2["store_id"] != 1634
+
+
+def test_restore_profile_document_deletes_oldest_bot_profile_file():
+    from grocery.bot import GroceryBot
+
+    class _API:
+        def __init__(self):
+            self.deleted = []
+            self.sent = []
+
+        def call_json(self, method, params=None):
+            params = params or {}
+            if method == "deleteMessage":
+                self.deleted.append(params.get("message_id"))
+            return {"ok": True}
+
+        def get_file(self, fid):
+            return {"file_path": f"docs/{fid}.yaml"}
+
+        def download_file(self, fp):
+            return b"chat_id: 1\nswitch_threshold: 4321\n"
+
+        def send_message(self, chat_id, text, **kw):
+            self.sent.append(text)
+            return {"ok": True, "result": {"message_id": 900}}
+
+        def get_chat(self, chat_id):
+            return {}
+
+    api = _API()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    # old bot-sent profile doc exists in chat
+    bot.state.set_profile_ref(1, 500, "f500")
+    bot.state.add_profile_doc(1, 500, "f500")
+    # user forwards a fresh profile.yaml
+    bot._restore_profile_document(1, {"message_id": 777}, {"file_id": "f777"})
+    assert 500 in api.deleted
+    assert bot.state.get_profile_ref(1)["message_id"] == 777
+    assert [d["message_id"] for d in bot.state.list_profile_docs(1)] == [777]

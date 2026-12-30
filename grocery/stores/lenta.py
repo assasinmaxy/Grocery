@@ -91,18 +91,46 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2 * r * math.asin(math.sqrt(a))
 
 
+CITY_NAMES = (
+    "москва", "санкт-петербург", "спб", "новосибирск", "екатеринбург", "казань", "нижний новгород",
+    "челябинск", "самара", "омск", "ростов-на-дону", "уфа", "красноярск", "воронеж", "пермь",
+    "волгоград", "краснодар", "саратов", "тюмень", "тольятти", "ижевск", "барнаул", "ульяновск",
+    "иркутск", "хабаровск", "ярославль", "владивосток", "махачкала", "томск", "оренбург", "кемерово",
+    "новокузнецк", "рязань", "астрахань", "набережные челны", "пенза", "липецк", "киров", "чебоксары",
+    "тула", "калининград", "балашиха", "курск", "севастополь", "сочи", "стала", "тверь", "магнитогорск",
+    "иваново", "брянск", "белгород", "сургут", "владимир", "нижний тагил", "архангельск", "чита",
+    "калуга", "смоленск", "волжский", "курган", "орёл", "череповец", "вологда", "саранск", "тамбов",
+    "стерлитамак", "грозный", "якутск", "кострома", "петрозаводск", "нижневартовск", "новороссийск",
+    "йошкар-ола", "ханты-мансийск", "мытищи", "люберцы", "химки", "подольск", "королёв", "одинцово",
+)
+
+
 def infer_city(address: str) -> str:
     raw = (address or "").strip()
     if not raw:
         return "Москва"
+    low_raw = raw.lower()
+    # City may be given without a comma ("Москва Ильменский проезд 14к3"): match a known city prefix.
+    for cname in sorted(CITY_NAMES, key=len, reverse=True):
+        if low_raw == cname or low_raw.startswith(cname + " ") or low_raw.startswith(cname + ","):
+            rest = low_raw[len(cname):].strip(" ,.")
+            if rest and any(it in rest for it in ("пр", "ул", "проезд", "корп", "к ", "д.")):
+                return cname.title() if cname not in ("спб",) else "Санкт-Петербург"
+            if not rest:
+                return cname.title()
     first = raw.split(",", 1)[0].strip()
     low = first.lower()
     if low.startswith(("г.", "г ")):
         first = first[2:].strip()
-    # If first token looks like a street ("ул.", "пр-т", "ш.", etc.), default to Москва
-    if any(low.startswith(p) for p in ("ул", "пр-", "пр.", "просп", "пер", "ш.", "шосс", "бул", "наб", "пл.")):
+        low = first.lower()
+        return first or "Москва"
+    # Looks like a street / address, not a city -> default to Москва
+    if any(low.startswith(x) for x in ("ул", "пр-", "пр.", "просп", "проезд", "пер", "ш.", "шосс", "бул", "наб", "пл.", "д.", "корп")):
         return "Москва"
-    return first or "Москва"
+    # Multi-word first segment that isn't a known city probably includes a street
+    if " " in first and low not in CITY_NAMES:
+        return "Москва"
+    return first.title() if first else "Москва"
 
 class LentaProvider(StoreProvider):
     id = "lenta"
@@ -330,6 +358,9 @@ class LentaProvider(StoreProvider):
             type_name = "hypermarket" if want == "hyper" else "supermarket"
             city_name = (city or "Москва").strip() or "Москва"
             rows = self._list_stores_by_type(city_name, type_name, max_pages=15 if want == "super" else 10)
+            if not rows and city_name != "Москва":
+                # Guard: an unparsed city string must not disable the banned-store fallback
+                rows = self._list_stores_by_type("Москва", type_name, max_pages=15 if want == "super" else 10)
             scored = []
             for it in rows:
                 try:

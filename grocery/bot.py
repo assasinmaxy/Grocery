@@ -146,6 +146,18 @@ class GroceryBot:
             data["profile_message_id"] = msg_id
             data["profile_file_id"] = file_id
             self.profiles[chat_id] = data
+            # Keep a single profile.yaml in chat: remove previously sent bot documents
+            prev = set()
+            ref_old = self.state.get_profile_ref(chat_id)
+            if ref_old and ref_old.get("message_id"):
+                prev.add(ref_old["message_id"])
+            for doc in self.state.list_profile_docs(chat_id):
+                if doc.get("message_id"):
+                    prev.add(doc["message_id"])
+            for old_pid in prev:
+                if old_pid and old_pid != msg_id:
+                    self._delete_message(chat_id, old_pid)
+                    self.state.remove_profile_doc(chat_id, old_pid)
             self.state.set_profile_ref(chat_id, msg_id, file_id)
             if msg_id:
                 self.state.add_profile_doc(chat_id, msg_id, file_id)
