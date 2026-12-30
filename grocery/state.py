@@ -35,6 +35,8 @@ class State:
             PRIMARY KEY(chat_id, run_date, kind))""")
         c.execute("""CREATE TABLE IF NOT EXISTS kv(
             chat_id INTEGER, key TEXT, value TEXT, PRIMARY KEY(chat_id, key))""")
+        c.execute("""CREATE TABLE IF NOT EXISTS msg_ids(
+            chat_id INTEGER, message_id INTEGER, ts REAL, PRIMARY KEY(chat_id, message_id))""")
         # migrate existing preflights table if run_date column missing
         cols = {r[1] for r in c.execute("PRAGMA table_info(preflights)").fetchall()}
         if "run_date" not in cols:
@@ -58,6 +60,11 @@ class State:
             args.append(since_ts)
         q += " ORDER BY ts"
         return [dict(r) for r in self.conn.execute(q, args).fetchall()]
+
+    def mark_message_deleted(self, chat_id: int, message_id: int):
+        self.conn.execute("UPDATE messages SET deleted=1 WHERE chat_id=? AND message_id=?",
+                          (chat_id, message_id))
+        self.conn.commit()
 
     def clear_messages(self, chat_id: int):
         self.conn.execute("UPDATE messages SET deleted=1 WHERE chat_id=?", (chat_id,))
@@ -149,6 +156,21 @@ class State:
 
     def del_kv(self, chat_id: int, key: str):
         self.conn.execute("DELETE FROM kv WHERE chat_id=? AND key=?", (chat_id, key))
+        self.conn.commit()
+
+    def add_msg_id(self, chat_id: int, message_id):
+        if not message_id:
+            return
+        self.conn.execute("INSERT OR IGNORE INTO msg_ids(chat_id,message_id,ts) VALUES(?,?,?)",
+                          (chat_id, int(message_id), time.time()))
+        self.conn.commit()
+
+    def get_msg_ids(self, chat_id: int) -> List[int]:
+        rows = self.conn.execute("SELECT message_id FROM msg_ids WHERE chat_id=? ORDER BY ts", (chat_id,)).fetchall()
+        return [r[0] for r in rows]
+
+    def clear_msg_ids(self, chat_id: int):
+        self.conn.execute("DELETE FROM msg_ids WHERE chat_id=?", (chat_id,))
         self.conn.commit()
 
     def chat_ids(self):

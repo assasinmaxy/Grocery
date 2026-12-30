@@ -1183,3 +1183,101 @@ def test_update_manifest_skips_address_like_entry():
     manifest_items = [m["item"] for m in bot.profile(1)["manifest"]]
     assert "Сыр пармезан" in manifest_items
     assert not any("Ильменский" in x or "проезд" in x.lower() for x in manifest_items), manifest_items
+
+
+class _ProbeAPI:
+    def __init__(self, deleted_ids=()):
+        self.deleted_ids = set(deleted_ids)
+        self.sent = []
+        self.deleted = []
+        self._mid = 100
+
+    def call_json(self, method, params=None):
+        params = params or {}
+        if method == "deleteMessage":
+            self.deleted.append(params.get("message_id"))
+            return {"ok": True}
+        if method == "editMessageText":
+            self.sent.append((params.get("message_id"), params.get("text", ""), params.get("reply_markup")))
+            return {"ok": True, "result": {"message_id": params.get("message_id")}}
+        if method == "setMessageReaction":
+            mid = params.get("message_id")
+            if mid in self.deleted_ids:
+                return {"ok": False, "description": "Bad Request: message to react not found"}
+            return {"ok": True, "result": True}
+        return {"ok": True, "result": {"message_id": params.get("message_id", 1)}}
+
+    def send_message(self, chat_id, text, **kw):
+        self._mid += 1
+        self.sent.append((self._mid, text, kw.get("reply_markup")))
+        return {"ok": True, "result": {"message_id": self._mid}}
+
+    def message_exists(self, chat_id, message_id):
+        if message_id in self.deleted_ids:
+            return False
+        return True
+
+    def get_chat(self, chat_id):
+        return {}
+
+    def send_document(self, *a, **k):
+        return {"ok": True, "result": {"message_id": 1, "document": {"file_id": "f1"}}}
+
+
+def test_prune_deleted_messages_drops_user_deleted_wish():
+    from grocery.bot import GroceryBot
+    from grocery.parsing import parse_wish
+
+    api = _ProbeAPI(deleted_ids={225})
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    bot.profile(1)
+    bot.state.save_message(1, 112, "u", "Сыр пармезан")
+    bot.state.save_message(1, 225, "u", "Москва Ильменский проезд 14к3")
+    kept = bot._prune_deleted_messages(1, bot.state.get_messages(1))
+    assert [m["message_id"] for m in kept] == [112]
+    # and the DB is updated so the deleted wish never comes back
+    assert [m["message_id"] for m in bot.state.get_messages(1)] == [112]
+
+
+def test_reset_requires_confirmation_and_deletes_all_but_profile():
+    from grocery.bot import GroceryBot
+    from grocery.parsing import parse_wish
+
+    api = _ProbeAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    p = bot.profile(1)
+    bot.state.set_profile_ref(1, 500, "f500")
+    bot.state.add_profile_doc(1, 500, "f500")
+    p["profile_message_id"] = 500
+    bot.state.save_message(1, 112, "u", "Сыр пармезан")
+    bot.state.add_msg_id(1, 112)
+    bot.state.add_msg_id(1, 600)
+
+    # first press: only a confirmation prompt, nothing deleted yet
+    bot.handle_callback({"id": "c1", "data": "menu:reset", "message": {"chat": {"id": 1}, "message_id": 10}})
+    kb_txt = "".join(str(kb) for _, _, kb in api.sent)
+    assert "Удалить" in kb_txt and "Назад" in kb_txt
+    assert 112 in [m["message_id"] for m in bot.state.get_messages(1)]
+    assert api.deleted == []
+
+    # confirm: user message 112 and bot message 600 deleted; profile doc 500 kept
+    bot.handle_callback({"id": "c2", "data": "reset:confirm", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert 112 in api.deleted and 600 in api.deleted
+    assert 500 not in api.deleted
+    assert bot.state.get_messages(1) == []
+
+
+def test_profile_document_caption_warns_not_to_delete():
+    from grocery.bot import GroceryBot
+
+    captured = {}
+
+    class _API(_ProbeAPI):
+        def send_document(self, chat_id, filename, content, caption=None):
+            captured["caption"] = caption
+            return {"ok": True, "result": {"message_id": 700, "document": {"file_id": "f700"}}}
+
+    api = _API()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    bot.save_profile(1, bot.profile(1))
+    assert "Не удалять" in (captured.get("caption") or "")

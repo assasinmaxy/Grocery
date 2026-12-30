@@ -108,6 +108,26 @@ class TelegramAPI:
     def set_my_commands(self, commands: List[dict]) -> dict:
         return self.call_json("setMyCommands", {"commands": commands})
 
+    def message_exists(self, chat_id, message_id) -> Optional[bool]:
+        """Probe whether a message still exists (empty reaction has no side effects).
+
+        Returns True/False, or None if the probe itself failed (network / not supported).
+        """
+        try:
+            res = self.call_json("setMessageReaction", {
+                "chat_id": chat_id, "message_id": int(message_id), "reaction": [],
+            })
+        except Exception:
+            return None
+        if not isinstance(res, dict):
+            return None
+        if res.get("ok"):
+            return True
+        desc = (res.get("description") or "").lower()
+        if "not found" in desc:
+            return False
+        return None
+
     def get_chat(self, chat_id) -> dict:
         res = self.call("getChat", {"chat_id": chat_id})
         return res.get("result") or {}

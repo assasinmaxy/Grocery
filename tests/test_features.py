@@ -199,6 +199,12 @@ def test_menu_callback_sbros_and_sobiray():
     bot.handle_callback({"id": "c", "data": "menu:sobiray", "message": {"chat": {"id": 1}, "message_id": 2}})
     assert api.sent
     bot.handle_callback({"id": "c", "data": "menu:sbros", "message": {"chat": {"id": 1}, "message_id": 2}})
+    # first press shows a confirmation (Удалить / Назад); messages are kept until confirmed
+    confirm_kb = api.edited[-1][2] if api.edited else None
+    txt = " ".join(t for _, t in api.sent) + " ".join(e[1] for e in api.edited if len(e) > 1 and isinstance(e[1], str))
+    assert "Удалить" in str(confirm_kb) or "Удалить" in txt
+    assert bot.state.get_messages(1) != []
+    bot.handle_callback({"id": "c2", "data": "reset:confirm", "message": {"chat": {"id": 1}, "message_id": 2}})
     assert bot.state.get_messages(1) == []
 
 def test_menu_magaziny_callback_shows_keyboard():

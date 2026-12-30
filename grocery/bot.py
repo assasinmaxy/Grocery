@@ -171,7 +171,8 @@ class GroceryBot:
         with self._profile_lock:
             try:
                 content = to_yaml(profile).encode("utf-8")
-                res = self.api.send_document(chat_id, "profile.yaml", content, caption="Профиль чата (обновлён)")
+                res = self.api.send_document(chat_id, "profile.yaml", content,
+                                             caption="Профиль чата (обновлён). Не удалять!")
                 if res.get("ok"):
                     mid = res["result"]["message_id"]
                     fid = res["result"].get("document", {}).get("file_id")
@@ -221,6 +222,10 @@ class GroceryBot:
             if not text.startswith("/") and text.strip():
                 if not is_edit:
                     self.state.save_message(chat_id, msg["message_id"], author, text)
+                    try:
+                        self.state.add_msg_id(chat_id, msg["message_id"])
+                    except Exception:
+                        pass
                 else:
                     self.state.save_message(chat_id, msg["message_id"], author, text, edited=True)
         if not text:
@@ -343,7 +348,14 @@ class GroceryBot:
 
     # ---------- helpers & UI ----------
     def send(self, chat_id: int, text: str, **kwargs):
-        return self.api.send_message(chat_id, text, **kwargs)
+        res = self.api.send_message(chat_id, text, **kwargs)
+        try:
+            mid = (res or {}).get("result", {}).get("message_id") if isinstance(res, dict) else None
+            if mid:
+                self.state.add_msg_id(chat_id, mid)
+        except Exception:
+            pass
+        return res
 
     def _delete_message(self, chat_id: int, message_id):
         if not message_id:
@@ -844,8 +856,17 @@ class GroceryBot:
             elif action in ("settings",):
                 self.show_settings(chat_id, mid)
             elif action in ("reset", "sbros"):
-                self.state.clear_messages(chat_id)
-                self.show_info(chat_id, "Список продуктов очищен. Накопленные пожелания удалены, настройки и аккаунты сохранены.", edit_message_id=mid)
+                kb = {"inline_keyboard": [[
+                    {"text": "Удалить", "callback_data": "reset:confirm"},
+                    {"text": "Назад", "callback_data": "menu:main"},
+                ]]}
+                self._render(
+                    chat_id,
+                    "Очистить список продуктов?\n\n"
+                    "В чате будут удалены почти все сообщения (сообщения с продуктами, ссылки на корзины, "
+                    "вопросы и ответы бота). Останется только файл конфигурации profile.yaml (не удалять!).",
+                    kb, mid)
+
             elif action in ("profile", "profil"):
                 self.show_settings(chat_id, mid)
             elif action in ("help", "pomoshch"):
@@ -965,6 +986,31 @@ class GroceryBot:
                 self._remove_lenta_banned(chat_id, p, sid)
                 self.show_lenta_banned(chat_id, edit_message_id=mid)
                 return
+            return
+        if data == "reset:confirm":
+            self._delete_message(chat_id, mid)
+            # keep the profile.yaml document alive
+            keep = set()
+            ref = self.state.get_profile_ref(chat_id)
+            if ref and ref.get("message_id"):
+                keep.add(int(ref["message_id"]))
+            for d in self.state.list_profile_docs(chat_id):
+                if d.get("message_id"):
+                    keep.add(int(d["message_id"]))
+            prof_pid = self.profile(chat_id).get("profile_message_id")
+            if prof_pid:
+                keep.add(int(prof_pid))
+            # delete every tracked message (bot + user) except the profile file
+            deleted = 0
+            for m_id in self.state.get_msg_ids(chat_id):
+                if m_id in keep:
+                    continue
+                self._delete_message(chat_id, m_id)
+                deleted += 1
+            self.state.clear_messages(chat_id)
+            self.state.clear_msg_ids(chat_id)
+            self.audit.log("reset_confirmed", {"deleted": deleted}, chat_id=chat_id)
+            self.show_info(chat_id, "Список продуктов очищен. Почти все сообщения удалены, конфигурация сохранена.")
             return
         if data.startswith("ask:"):
             self._start_input_prompt(chat_id, data.split(":", 1)[1], menu_message_id=mid)
@@ -1487,12 +1533,44 @@ class GroceryBot:
             pass
         return progress_mid
 
+    def _prune_deleted_messages(self, chat_id: int, msgs: List[dict]) -> List[dict]:
+        """Drop wishes whose original chat message was deleted by the user.
+
+        Telegram has no direct API to check a message, so we use a harmless empty
+        reaction probe (`setMessageReaction` with reaction=[]) — it returns
+        "message to react not found" for deleted messages. Synthetic ids (>= 900000)
+        used for rebuilds are skipped.
+        """
+        if not msgs or not hasattr(self.api, "message_exists"):
+            return msgs
+        alive: List[dict] = []
+        checked = 0
+        for m in msgs:
+            mid = m.get("message_id")
+            if not isinstance(mid, int) or mid >= 900000 or mid <= 0 or checked >= 40:
+                alive.append(m)
+                continue
+            checked += 1
+            try:
+                exists = self.api.message_exists(chat_id, mid)
+            except Exception:
+                exists = None
+            if exists is False:
+                try:
+                    self.state.mark_message_deleted(chat_id, mid)
+                except Exception:
+                    pass
+                self.audit.log("wish_message_deleted", {"message_id": mid, "text": m.get("text")}, chat_id=chat_id)
+                continue
+            alive.append(m)
+        return alive
+
     def run_purchase(self, chat_id: int, trigger: str = "command"):
         self._apply_chat_token(chat_id)
         self.llm_calls = 0
         llm_warnings: List[str] = []
         p = self.profile(chat_id)
-        msgs = self.state.get_messages(chat_id)
+        msgs = self._prune_deleted_messages(chat_id, self.state.get_messages(chat_id))
         if not msgs:
             return  # no messages — silence
         progress_mid = self._update_progress(chat_id, None, "Сборка корзины: разбор списка...")
@@ -2407,7 +2485,7 @@ class GroceryBot:
         find the most expensive line item, and send a link with Замена / Отмена buttons."""
         self._apply_chat_token(chat_id)
         p = self.profile(chat_id)
-        msgs = self.state.get_messages(chat_id)
+        msgs = self._prune_deleted_messages(chat_id, self.state.get_messages(chat_id))
         if not msgs:
             if interactive:
                 self.send(chat_id, "Список продуктов пуст.")
