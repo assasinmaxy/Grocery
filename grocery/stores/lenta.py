@@ -119,35 +119,12 @@ class LentaProvider(StoreProvider):
         self.store_id = store_id
         self.latitude = latitude
         self.longitude = longitude
-        # Alternative delivery hubs of the same format near the address: Lenta's website
-        # may pick any of them, so cart items should be in stock in all of them.
-        self.candidate_store_ids: List[int] = []
 
     def set_location(self, store_id: Optional[int] = None,
                      latitude: Optional[float] = None, longitude: Optional[float] = None):
         self.store_id = store_id
         self.latitude = latitude
         self.longitude = longitude
-
-    def set_candidates(self, ids: List[int]):
-        self.candidate_store_ids = [int(i) for i in (ids or []) if i]
-
-    def stock_across_candidates(self, item_id) -> Dict[int, int]:
-        """Stock of a product in every candidate hub (unknown -> -1, treated as available)."""
-        out: Dict[int, int] = {}
-        for sid in self.candidate_store_ids:
-            try:
-                d = self.client.call_tool("storefront_product_details", {"id": int(item_id), "storeId": int(sid)})
-                it = (d.get("data") or {}).get("item") or {}
-                out[int(sid)] = int(it.get("stock") or 0)
-            except Exception:
-                out[int(sid)] = -1
-        return out
-
-    def worst_stock(self, item_id) -> int:
-        """Min stock across candidates; 0 means the website may show it as out of stock."""
-        vals = [v for v in self.stock_across_candidates(item_id).values() if v >= 0]
-        return min(vals) if vals else -1
 
     def _list_stores_by_type(self, city: str, store_type: str, max_pages: int = 15) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
@@ -304,78 +281,6 @@ class LentaProvider(StoreProvider):
             "distance": None,
             "label": format_hub_label({"format": fmt, "address": addr}),
         }
-
-    def nearest_stores(self, latitude: float, longitude: float, fmt: str = "",
-                       limit: int = 4, city: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Up to ``limit`` delivery hubs of the wanted format, nearest first.
-
-        ``storefront_resolve_store`` returns only ONE hub per format (the app's zone),
-        so we prepend it and then add the nearest stores of that format from the city
-        list by straight-line distance. Those are exactly the stores the Lenta website
-        may pick for the same address, so cart items must be in stock in all of them.
-        """
-        want = (fmt or "").strip().lower()
-        if want not in ("hyper", "super"):
-            want = "super"
-        out: List[Dict[str, Any]] = []
-        seen: set = set()
-        try:
-            res = self.client.call_tool(
-                "storefront_resolve_store",
-                {"latitude": float(latitude), "longitude": float(longitude)},
-            )
-            data = res.get("data", res) if isinstance(res, dict) else {}
-            hubs = list(data.get("hubs") or []) if isinstance(data, dict) else []
-            for h in sorted([x for x in hubs if (x.get("format") or "").lower() == want],
-                            key=lambda x: x.get("distance") if isinstance(x.get("distance"), (int, float)) else 10**9):
-                sid = h.get("storeId") or h.get("aliasId") or h.get("id")
-                if sid is None or int(sid) in seen:
-                    continue
-                seen.add(int(sid))
-                addr = (h.get("address") or "").strip()
-                out.append({
-                    "store_id": int(sid),
-                    "format": want,
-                    "address": addr,
-                    "distance": h.get("distance"),
-                    "label": format_hub_label({"format": want, "address": addr}),
-                })
-                break
-        except Exception:
-            pass
-        try:
-            type_name = "hypermarket" if want == "hyper" else "supermarket"
-            city_name = (city or "Москва").strip() or "Москва"
-            rows = self._list_stores_by_type(city_name, type_name, max_pages=15 if want == "super" else 10)
-            scored = []
-            for it in rows:
-                try:
-                    d = haversine_m(float(latitude), float(longitude), float(it["latitude"]), float(it["longitude"]))
-                except Exception:
-                    continue
-                scored.append((d, it))
-            scored.sort(key=lambda t: t[0])
-            for d, it in scored:
-                if len(out) >= limit:
-                    break
-                code = str(it.get("id") or "")
-                if not code:
-                    continue
-                sid = self._resolve_store_id(code, want)
-                if sid is None or int(sid) in seen:
-                    continue
-                seen.add(int(sid))
-                addr = (it.get("address") or "").strip()
-                out.append({
-                    "store_id": int(sid),
-                    "format": want,
-                    "address": addr,
-                    "distance": round(d),
-                    "label": format_hub_label({"format": want, "address": addr}),
-                })
-        except Exception:
-            pass
-        return out[:limit]
 
     def nearest_store(self, latitude: float, longitude: float, fmt: str = "",
                       city: Optional[str] = None) -> Optional[Dict[str, Any]]:
