@@ -380,12 +380,12 @@ def test_apply_chat_token_refreshes_expired_oauth_token(monkeypatch):
 def test_handle_update_restores_profile_from_document(monkeypatch):
     api = _MiniAPI()
     api.get_file = lambda fid: {"file_path": f"docs/{fid}.yaml"}
-    api.download_file = lambda fp: b"chat_id: 1\nbudget: 8888\n"
+    api.download_file = lambda fp: b"chat_id: 1\nswitch_threshold: 8888\n"
     bot = GroceryBot(token="x", db_path=":memory:", api=api)
     bot.handle_update({"update_id": 1, "message": {
         "message_id": 501, "chat": {"id": 1, "type": "private"}, "from": {"id": 2, "is_bot": False},
         "document": {"file_name": "profile.yaml", "file_id": "f501"}}})
-    assert bot.profile(1)["budget"] == 8888
+    assert bot.profile(1)["switch_threshold"] == 8888
     assert bot.state.get_profile_ref(1) == {"message_id": 501, "file_id": "f501"}
     assert any("Профиль восстановлен" in t for _, t in api.sent)
 

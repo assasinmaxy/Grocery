@@ -64,8 +64,8 @@ def test_bot_profile_persistence_via_chat(monkeypatch):
         sent_profiles.append(content.decode())
         return {"ok": True, "result": {"message_id": 42, "document": {"file_id": "f42"}}}
     api.send_document = fake_doc
-    bot.cmd(1, {}, "/budget 6500")
-    assert sent_profiles and "budget: 6500" in sent_profiles[-1]
+    bot.cmd(1, {}, "/threshold 6500")
+    assert sent_profiles and "switch_threshold: 6500" in sent_profiles[-1]
 
 def test_bot_handle_update_message():
     bot, api = make_bot()

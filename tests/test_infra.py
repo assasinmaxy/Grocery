@@ -97,10 +97,10 @@ def test_mcp_error(monkeypatch):
         c.call_tool("x", {})
 
 def test_profile_roundtrip():
-    p = new_profile(-100123, budget=4000)
+    p = new_profile(-100123, switch_threshold=4000)
     txt = to_yaml(p)
     q = from_yaml(txt)
-    assert q["budget"] == 4000 and q["chat_id"] == -100123
+    assert q["switch_threshold"] == 4000 and q["chat_id"] == -100123
 
 def test_store_provider_defaults():
     class P(StoreProvider):

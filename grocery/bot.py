@@ -38,7 +38,6 @@ ALIASES = {
     "магазины": "stores",
     "адрес": "address",
     "триггеры": "triggers",
-    "бюджет": "budget",
     "порог": "threshold",
     "баланс": "balance",
     "приоритет": "priority",
@@ -302,8 +301,6 @@ class GroceryBot:
             self.cmd_stores(chat_id, arg)
         elif cmd == "address":
             self.cmd_address(chat_id, arg)
-        elif cmd == "budget":
-            self.cmd_set_number(chat_id, "budget", arg, "Бюджет, ₽")
         elif cmd == "threshold":
             self.cmd_set_number(chat_id, "switch_threshold", arg, "Порог разделения корзин, ₽")
         elif cmd == "balance":
@@ -396,7 +393,7 @@ class GroceryBot:
         text = (
             "Главное меню\n"
             f"Магазины: {', '.join(self.providers[s].name if s in self.providers else s for s in p['stores'])}\n"
-            f"Бюджет: {p['budget']:g} ₽ | Разделение от: {p['switch_threshold']:g} ₽"
+            f"Разделение от: {p['switch_threshold']:g} ₽"
         )
         return self._render(chat_id, text, self.menu_keyboard(chat_id), edit_message_id)
 
@@ -417,7 +414,7 @@ class GroceryBot:
             "Раздел «Настройки»:\n"
             "- Настройки магазинов — включить/выключить магазины, аккаунт ВкусВилла (ключи и вход) и выбор магазина Ленты (адрес доставки и ближайший магазин).\n"
             "- Приоритет магазинов — выбрать основной магазин.\n"
-            "- Бюджет — лимит на закупку (при превышении бот предупредит, но корзину соберёт).\n"
+
             "- Порог разделения корзин — сумма, выше которой заказ может делиться между магазинами.\n"
             "- Разница для разделения — минимальная разница между корзинами, чтобы имело смысл делить заказ.\n"
             "- Минимум корзины при разделении — нижняя граница суммы для каждого магазина.\n"
@@ -443,7 +440,6 @@ class GroceryBot:
             "Настройки чата\n"
             f"Магазины: {stores_s}\n"
             f"Приоритет: {prio_s}\n"
-            f"Бюджет: {p['budget']:g} ₽\n"
             f"Разделение на несколько корзин от: {p['switch_threshold']:g} ₽\n"
             f"Разница для разделения: {p['balance_diff_threshold']:g} ₽\n"
             f"Минимум корзины при разделении: {bm_s}\n"
@@ -457,7 +453,6 @@ class GroceryBot:
         rows = [
             [{"text": "Настройки магазинов", "callback_data": "menu:shops"}],
             [{"text": "Приоритет магазинов", "callback_data": "menu:priority"}],
-            [{"text": "Бюджет", "callback_data": "menu:budget"}],
             [{"text": "Порог разделения корзин", "callback_data": "menu:threshold"}],
             [{"text": "Разница для разделения", "callback_data": "menu:diff"}],
             [{"text": "Минимум корзины при разделении", "callback_data": "menu:balance"}],
@@ -531,17 +526,6 @@ class GroceryBot:
             rows.append([{"text": f"Сначала {self.providers[s].name}", "callback_data": f"prio:{s}"}])
         rows.append(self._back_row("menu:settings"))
         return self._render(chat_id, f"Текущий приоритет: {cur}\nВыберите основной магазин:", {"inline_keyboard": rows}, edit_message_id)
-
-    def show_budget(self, chat_id: int, edit_message_id: int | None = None):
-        p = self.profile(chat_id)
-        rows = [
-            [{"text": "3000 ₽", "callback_data": "num:budget:3000"},
-             {"text": "5000 ₽", "callback_data": "num:budget:5000"},
-             {"text": "10000 ₽", "callback_data": "num:budget:10000"}],
-            [{"text": "Ввести своё значение", "callback_data": "ask:budget"}],
-            self._back_row("menu:settings"),
-        ]
-        return self._render(chat_id, f"Бюджет на закупку: {p['budget']:g} ₽", {"inline_keyboard": rows}, edit_message_id)
 
     def show_threshold(self, chat_id: int, edit_message_id: int | None = None):
         p = self.profile(chat_id)
@@ -804,8 +788,6 @@ class GroceryBot:
                 self.show_stores(chat_id, mid)
             elif action in ("priority", "prioritet"):
                 self.show_priority(chat_id, mid)
-            elif action in ("budget", "byudzhet"):
-                self.show_budget(chat_id, mid)
             elif action in ("threshold", "porog"):
                 self.show_threshold(chat_id, mid)
             elif action == "diff":
@@ -843,9 +825,7 @@ class GroceryBot:
             p[key] = float(val_s)
             self.save_profile(chat_id, p)
             self.api.call_json("answerCallbackQuery", {"callback_query_id": cq["id"]})
-            if key == "budget":
-                self.show_budget(chat_id, mid)
-            elif key == "balance_diff_threshold":
+            if key == "balance_diff_threshold":
                 self.show_diff(chat_id, mid)
             else:
                 self.show_threshold(chat_id, mid)
@@ -972,7 +952,6 @@ class GroceryBot:
         self._cleanup_setup(chat_id)
         prompts = {
             "address": ("Пришлите адрес доставки отдельным сообщением (например: Москва, ул. Ленина, 1).", "menu:shop_lenta"),
-            "budget": ("Пришлите сумму бюджета в рублях отдельным сообщением (например: 6000).", "menu:budget"),
             "threshold": ("Пришлите порог разделения на несколько корзин в рублях отдельным сообщением (например: 3500).", "menu:threshold"),
             "diff": ("Пришлите разницу сумм для разделения корзин в рублях отдельным сообщением (например: 300).", "menu:diff"),
             "schedule": ("Пришлите дни и время отдельным сообщением (например: wed,sat 15:00).", "menu:triggers"),
@@ -1014,10 +993,7 @@ class GroceryBot:
                 self.save_profile(chat_id, p)
             except ValueError:
                 pass
-        if key == "budget":
-            self.show_budget(chat_id)
-        else:
-            self.show_threshold(chat_id)
+        self.show_threshold(chat_id)
 
     def cmd_balance(self, chat_id: int, arg: str):
         p = self.profile(chat_id)
@@ -1216,13 +1192,6 @@ class GroceryBot:
                     self.show_lenta_hubs(chat_id, edit_message_id=menu_mid)
                 else:
                     self.show_address(chat_id, edit_message_id=menu_mid)
-            elif kind == "budget":
-                try:
-                    p["budget"] = float(value.replace(",", "."))
-                    self.save_profile(chat_id, p)
-                except ValueError:
-                    pass
-                self.show_budget(chat_id, edit_message_id=menu_mid)
             elif kind == "threshold":
                 try:
                     p["switch_threshold"] = float(value.replace(",", "."))
@@ -1779,7 +1748,6 @@ class GroceryBot:
         need_cart_check = (
             used_llm_parse
             or any(bool(v) for v in missing.values())
-            or sum(totals.values()) > float(p.get("budget") or 5000)
         )
         if self.llm and self.llm_calls <= 20 and picks and need_cart_check:
             try:

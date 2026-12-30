@@ -187,7 +187,7 @@ def test_menu_command_and_keyboard():
 
 def test_menu_callback_actions():
     bot, api, _, _ = _bot()
-    for act in ["byudzhet", "porog", "voprosy", "adres", "accounts", "profil", "pomoshch", "manifest", "balans", "triggery", "settings"]:
+    for act in ["porog", "voprosy", "adres", "accounts", "profil", "pomoshch", "manifest", "balans", "triggery", "settings"]:
         n = len(api.edited)
         bot.handle_callback({"id": "c", "data": f"menu:{act}", "message": {"chat": {"id": 1}, "message_id": 2}})
         assert len(api.edited) > n, act
@@ -225,6 +225,6 @@ def test_menu_only_menu_command_and_no_emojis():
 def test_russian_typed_command_works():
     bot, api, _, _ = _bot()
     bot.cmd(1, {}, "/настройки")
-    assert api.sent and ("Бюджет" in api.sent[-1][1] or "Чат" in api.sent[-1][1])
+    assert api.sent and ("Настройки чата" in api.sent[-1][1] or "Чат" in api.sent[-1][1])
     bot.cmd(1, {}, "/меню")
     assert api.sent

@@ -17,7 +17,7 @@ def _deleted_ids(api):
 def test_menu_no_emojis_and_no_slash_prompts_anywhere():
     bot, api, _, _ = _bot()
     # open every submenu
-    for action in ("main", "stores", "priority", "budget", "threshold", "balance",
+    for action in ("main", "stores", "priority", "threshold", "balance",
                    "triggers", "questions", "manifest", "address", "accounts", "settings", "profile", "help"):
         bot.handle_callback({"id": "c", "data": f"menu:{action}", "message": {"chat": {"id": 1}, "message_id": 10}})
     texts = [t for _, t, _ in api.edited] + [t for _, t in api.sent]
@@ -37,7 +37,7 @@ def test_menu_no_emojis_and_no_slash_prompts_anywhere():
 
 def test_every_submenu_has_back_button():
     bot, api, _, _ = _bot()
-    settings_submenus = ("shops", "priority", "budget", "threshold", "diff", "balance",
+    settings_submenus = ("shops", "priority", "threshold", "diff", "balance",
                          "triggers", "questions", "stores")
     for action in settings_submenus:
         bot.handle_callback({"id": "c", "data": f"menu:{action}", "message": {"chat": {"id": 1}, "message_id": 10}})
@@ -68,9 +68,6 @@ def test_button_settings_and_presets():
     bot, api, _, _ = _bot()
     bot.handle_callback({"id": "c", "data": "prio:lenta", "message": {"chat": {"id": 1}, "message_id": 10}})
     assert bot.profile(1)["store_priority"][0] == "lenta"
-
-    bot.handle_callback({"id": "c", "data": "num:budget:10000", "message": {"chat": {"id": 1}, "message_id": 10}})
-    assert bot.profile(1)["budget"] == 10000.0
 
     bot.handle_callback({"id": "c", "data": "num:switch_threshold:5000", "message": {"chat": {"id": 1}, "message_id": 10}})
     assert bot.profile(1)["switch_threshold"] == 5000.0
@@ -103,9 +100,6 @@ def test_text_prompts_for_all_inputs_and_cleanup():
 
     send_text("address", "Москва, Тверская 10", 101)
     assert bot.profile(1)["address"] == "Москва, Тверская 10"
-
-    send_text("budget", "7500", 102)
-    assert bot.profile(1)["budget"] == 7500.0
 
     send_text("threshold", "4200", 103)
     assert bot.profile(1)["switch_threshold"] == 4200.0
@@ -157,7 +151,7 @@ def test_show_profile_redirects_to_settings_without_secrets():
 
 def test_no_ab_abbreviation_and_no_commands_phrase():
     bot, api, _, _ = _bot()
-    for action in ("main", "stores", "priority", "budget", "threshold", "diff", "balance",
+    for action in ("main", "stores", "priority", "threshold", "diff", "balance",
                    "triggers", "questions", "manifest", "address", "accounts", "settings", "help"):
         bot.handle_callback({"id": "c", "data": f"menu:{action}", "message": {"chat": {"id": 1}, "message_id": 10}})
     for txt in api.all_texts():
@@ -193,7 +187,7 @@ def test_diff_setting_and_all_buttons_present():
     bot, api, _, _ = _bot()
     kb = bot.settings_keyboard(1)
     labels = [b["text"] for row in kb["inline_keyboard"] for b in row]
-    for expected in ("Настройки магазинов", "Приоритет магазинов", "Бюджет", "Порог разделения корзин",
+    for expected in ("Настройки магазинов", "Приоритет магазинов", "Порог разделения корзин",
                      "Разница для разделения", "Минимум корзины при разделении",
                      "Расписание", "Уровень вопросов", "Назад"):
         assert expected in labels, expected
@@ -208,6 +202,7 @@ def test_diff_setting_and_all_buttons_present():
     main_labels = [b["text"] for row in bot.menu_keyboard(1)["inline_keyboard"] for b in row]
     assert "Манифест предпочтений" in main_labels
     assert "Аккаунты магазинов" not in main_labels
+    assert "Бюджет" not in labels
     # one button per row so text is never truncated on mobile
     for row in kb["inline_keyboard"]:
         assert len(row) == 1, row

@@ -181,10 +181,11 @@ def test_stores_switch():
     bot.cmd(1, {}, "/stores lenta")
     assert bot.profile(1)["stores"] == ["lenta"]
 
-def test_budget_set():
+def test_budget_removed_from_profile_and_commands():
     bot, api, vv, ln = _bot_with({}, {})
+    assert "budget" not in bot.profile(1)
     bot.cmd(1, {}, "/budget 7000")
-    assert bot.profile(1)["budget"] == 7000
+    assert "budget" not in bot.profile(1)
 
 def test_question_level():
     bot, api, vv, ln = _bot_with({}, {})

@@ -22,7 +22,7 @@ def test_profile_restored_after_restart():
         stored[chat_id] = content
         return {"ok": True, "result": {"message_id": 42, "document": {"file_id": "f42"}}}
     api.send_document = fake_doc
-    bot1.cmd(1, {}, "/budget 6500")
+    bot1.cmd(1, {}, "/threshold 6500")
     bot1.cmd(1, {}, "/address Москва, Тверская 1")
     # fake getChat/getFile/download_file for the new bot instance
     api.get_chat = lambda chat_id: {"pinned_message": {"message_id": 42, "document": {"file_id": "f42"}}}
@@ -30,7 +30,7 @@ def test_profile_restored_after_restart():
     api.download_file = lambda fp, timeout=60: stored[1]
     bot2 = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": vv, "lenta": ln}, api=api)
     p = bot2.profile(1)
-    assert p["budget"] == 6500
+    assert p["switch_threshold"] == 6500
     assert "Тверская" in p["address"]
 
 
@@ -96,10 +96,11 @@ def test_address_without_arg_prompt():
     assert "Адрес доставки" in api.sent[-1][1]
 
 
-def test_budget_bad_value_keeps_old():
+def test_budget_command_no_longer_supported():
     bot, api, vv, ln = _bot_with({}, {})
+    assert "budget" not in bot.profile(1)
     bot.cmd(1, {}, "/budget abc")
-    assert bot.profile(1)["budget"] == 5000
+    assert "budget" not in bot.profile(1)
 
 
 def test_balance_no_args_shows():
@@ -131,7 +132,7 @@ def test_triggers_info():
 def test_settings_info():
     bot, api, vv, ln = _bot_with({}, {})
     bot.cmd(1, {}, "/settings")
-    assert "Бюджет" in api.sent[-1][1] or "Чат" in api.sent[-1][1]
+    assert "Настройки чата" in api.sent[-1][1] or "Чат" in api.sent[-1][1]
 
 
 def test_profile_cmd():

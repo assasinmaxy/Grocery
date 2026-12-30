@@ -237,10 +237,10 @@ def test_handle_update_ignores_empty_and_bot_messages():
 def test_setup_step_numeric_fields_handle_invalid_input_gracefully():
     api = _FakeAPI()
     bot = GroceryBot(token="x", db_path=":memory:", api=api)
-    for kind in ("budget", "threshold", "diff", "balance:vkusvill"):
+    for kind in ("threshold", "diff", "balance:vkusvill"):
         bot.setup_state[1] = {"kind": kind, "step": "value", "menu_mid": 10}
         bot.handle_setup_step(1, {"message_id": 99}, "not_a_number")
-    assert bot.profile(1)["budget"] == 5000
+    assert bot.profile(1)["switch_threshold"] == 3000
 
 
 def test_vk_start_login_error_is_shown_cleanly():
@@ -348,10 +348,10 @@ def test_bot_setup_diff_and_schedule_text_paths():
     bot.handle_setup_step(1, {"message_id": 99}, "сыр")
     assert any(m["item"] == "сыр" and m["level"] == "forbidden" for m in bot.profile(1)["manifest"])
     # Also invalid numbers stay safe
-    for kind in ("budget", "threshold", "diff", "balance:vkusvill"):
+    for kind in ("threshold", "diff", "balance:vkusvill"):
         bot.setup_state[1] = {"step": f"input:{kind}", "menu_msg": 10}
         bot.handle_setup_step(1, {"message_id": 99}, "abc")
-    assert bot.profile(1)["budget"] == 5000
+    assert bot.profile(1)["switch_threshold"] == 3000
 
 
 def test_bot_question_card_edge_cases():
@@ -527,9 +527,9 @@ def test_bot_cmd_manifest_and_address_and_accounts():
 def test_bot_menu_callbacks_for_all_settings():
     api = _FakeAPI()
     bot = GroceryBot(token="x", db_path=":memory:", api=api)
-    for act in ("stores", "priority", "budget", "threshold", "diff", "balance", "triggers", "questions", "manifest", "address", "accounts", "settings", "help"):
+    for act in ("stores", "priority", "threshold", "diff", "balance", "triggers", "questions", "manifest", "address", "accounts", "settings", "help"):
         bot.handle_callback({"id": "c", "data": f"menu:{act}", "message": {"chat": {"id": 1}, "message_id": 10}})
-    assert len(api.edited) >= 13
+    assert len(api.edited) >= 12
 
 
 def test_oauth_manager_missing_creds_and_bad_state():
@@ -892,7 +892,7 @@ def test_save_profile_does_not_pin_message():
     api = _FakeAPI()
     bot = GroceryBot(token="x", db_path=":memory:", api=api)
     p = bot.profile(1)
-    p["budget"] = 4500
+    p["switch_threshold"] = 4500
     bot.save_profile(1, p)
     assert api.pinned == []
     assert p["profile_message_id"] is not None
@@ -904,14 +904,14 @@ def test_save_profile_does_not_pin_message():
 
 def test_profile_restores_from_sqlite_ref_without_pin():
     api = _FakeAPI()
-    yaml_doc = "chat_id: 1\nbudget: 7777\noauth:\n  tokens:\n    access_token: tok123\n"
+    yaml_doc = "chat_id: 1\nswitch_threshold: 7777\noauth:\n  tokens:\n    access_token: tok123\n"
     api.get_file = lambda fid: {"file_path": f"docs/{fid}.yaml"}
     api.download_file = lambda fp: yaml_doc.encode("utf-8")
 
     bot = GroceryBot(token="x", db_path=":memory:", api=api)
     bot.state.set_profile_ref(1, 42, "file42")
     loaded = bot.load_profile(1)
-    assert loaded["budget"] == 7777
+    assert loaded["switch_threshold"] == 7777
     assert loaded["profile_message_id"] == 42
     assert loaded["profile_file_id"] == "file42"
     assert loaded["oauth"]["tokens"]["access_token"] == "tok123"
@@ -919,13 +919,13 @@ def test_profile_restores_from_sqlite_ref_without_pin():
 
 def test_profile_ref_falls_back_to_pinned_document():
     api = _FakeAPI()
-    yaml_doc = "chat_id: 1\nbudget: 3210\n"
+    yaml_doc = "chat_id: 1\nswitch_threshold: 3210\n"
     api.get_chat = lambda cid: {"pinned_message": {"message_id": 77, "document": {"file_id": "fp77"}}}
     api.get_file = lambda fid: {"file_path": f"docs/{fid}.yaml"}
     api.download_file = lambda fp: yaml_doc.encode("utf-8")
     bot = GroceryBot(token="x", db_path=":memory:", api=api)
     loaded = bot.load_profile(1)
-    assert loaded["budget"] == 3210
+    assert loaded["switch_threshold"] == 3210
     assert bot.state.get_profile_ref(1) == {"message_id": 77, "file_id": "fp77"}
 
 
@@ -1348,8 +1348,8 @@ def test_oauth_verify_client_and_callback_errors(monkeypatch):
 def test_bot_num_and_stores_and_manifest_callbacks():
     api = _FakeAPI()
     bot = GroceryBot(token="x", db_path=":memory:", api=api)
-    bot.handle_callback({"id": "c1", "data": "num:budget:6000", "message": {"chat": {"id": 1}, "message_id": 10}})
-    assert bot.profile(1)["budget"] == 6000
+    bot.handle_callback({"id": "c1", "data": "num:switch_threshold:6000", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["switch_threshold"] == 6000
     bot.handle_callback({"id": "c2", "data": "menu:reset", "message": {"chat": {"id": 1}, "message_id": 10}})
     bot.handle_callback({"id": "c3", "data": "menu:profile", "message": {"chat": {"id": 1}, "message_id": 10}})
     assert len(api.edited) >= 2
