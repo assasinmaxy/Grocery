@@ -1758,14 +1758,9 @@ class GroceryBot:
             mode = "A"
             plan_stores = [chosen] if chosen in totals else list(totals)[:1]
         else:
-            vals = sorted(totals.values())
-            diff = vals[-1] - vals[0] if len(vals) > 1 else 0
-            if diff <= p.get("balance_diff_threshold", 300):
-                mode = "B"
-                plan_stores = ["vkusvill"] if "vkusvill" in totals else list(totals)[:1]
-            else:
-                mode = "B"
-                plan_stores = list(totals.keys())
+            # Always balance across stores when expected total > switch_threshold
+            mode = "B"
+            plan_stores = list(totals.keys())
         links = []
         if mode == "A":
             sid = plan_stores[0]
