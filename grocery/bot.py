@@ -8,7 +8,7 @@ from .audit_log import AuditLogger
 from .telegram_api import TelegramAPI
 from .profile import new_profile, to_yaml, from_yaml
 from .parsing import parse_messages, dedupe_wishes
-from .ranking import rank_candidates, compute_order_qty
+from .ranking import rank_candidates, compute_order_qty, modifier_in_candidates, mark_brand_candidates
 from .rating import rating_score
 from .balance import threshold_choice, find_plan
 from .state import State
@@ -1501,6 +1501,17 @@ class GroceryBot:
                 if not res:
                     miss.append(w.name)
                     continue
+                # If user named a brand/modifier (e.g. "северная долина") that VkusVill does not
+                # put into product names, search the catalog by the brand phrase itself.
+                mod_found, head_tok, modifier = modifier_in_candidates(w.text or w.name, res)
+                if not mod_found and modifier:
+                    try:
+                        brand_res = self._search_pool(prov, modifier, pool)
+                    except Exception:
+                        brand_res = []
+                    marked = mark_brand_candidates(head_tok, brand_res)
+                    if marked:
+                        res = res + marked
                 ordered, best_tier = rank_candidates(w, res, p.get("manifest") or [])
                 if not ordered:
                     miss.append(w.name)
@@ -1646,6 +1657,17 @@ class GroceryBot:
                             cands = self._search_pool(prov, new_q, pool)
                         except Exception:
                             cands = []
+                        # Also search by the brand/modifier phrase when the query names a brand
+                        # the catalog hides from product titles (e.g. "северная долина").
+                        mod_src = cur_it.get("wish_text") or cur_it.get("wish_name") or ""
+                        mf, head_tok, modifier = modifier_in_candidates(mod_src, cands)
+                        if not mf and modifier:
+                            try:
+                                bres = self._search_pool(prov, modifier, pool)
+                            except Exception:
+                                bres = []
+                            marked = mark_brand_candidates(head_tok, bres)
+                            cands = (cands or []) + marked
                         if not cands:
                             self.audit.log("replace_miss", {"store": sid, "iter": it_num, "index": idx, "old": cur_it.get("name"), "query": new_q, "reason": r.get("reason")}, chat_id=chat_id)
                             continue
@@ -1782,6 +1804,12 @@ class GroceryBot:
         q_warnings = self.build_questions(chat_id, wishes, picks)
         q_items = self.build_question_items(chat_id, wishes, picks, alternatives_by_key)
         warnings = list(llm_warnings) + q_warnings
+        # Warn when VkusVill cannot report stock (no OAuth): items may be out of stock
+        vv_prov = self.providers.get("vkusvill")
+        if ("vkusvill" in picks and vv_prov is not None
+                and getattr(vv_prov, "last_personalized", None) is False
+                and getattr(vv_prov, "last_availability_status", None) not in ("resolved", None)):
+            warnings.append("ВкусВилл: наличие не проверено — войдите в аккаунт в Настройки → Аккаунты магазинов.")
         self._update_progress(chat_id, progress_mid, "Сборка корзины: формирование ссылок...")
         self.pending_finalize[chat_id] = {
             "picks": picks,
@@ -2353,6 +2381,17 @@ class GroceryBot:
                             cands = self._search_pool(prov, new_q, pool)
                         except Exception:
                             cands = []
+                        # Also search by the brand/modifier phrase when the query names a brand
+                        # the catalog hides from product titles (e.g. "северная долина").
+                        mod_src = cur.get("wish_text") or cur.get("wish_name") or ""
+                        mf, head_tok, modifier = modifier_in_candidates(mod_src, cands)
+                        if not mf and modifier:
+                            try:
+                                bres = self._search_pool(prov, modifier, pool)
+                            except Exception:
+                                bres = []
+                            marked = mark_brand_candidates(head_tok, bres)
+                            cands = (cands or []) + marked
                         if not cands:
                             continue
                         w_match = next((w for w in wishes if self._wish_key(w) == cur["key"]), None)

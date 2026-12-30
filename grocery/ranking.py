@@ -97,6 +97,53 @@ def _matches_any(q_tok: str, c_toks: List[str]) -> bool:
     return any(_tokens_match(q_tok, ct) for ct in c_toks)
 
 
+def query_parts(text: str) -> Tuple[str, str]:
+    """Split a wish text into (head noun token, modifier phrase).
+
+    Example: 'Молоко 10 пачек северная долина' -> ('молоко', 'северная долина'),
+    so the brand phrase can be searched directly when the catalog omits brands
+    from product names.
+    """
+    toks = _significant_tokens(text)
+    if not toks:
+        return "", ""
+    if len(toks) == 1:
+        return toks[0], ""
+    hidx = _pick_head_index(toks)
+    head = toks[hidx]
+    rest = [t for t in toks if t != head and not t.isdigit()]
+    # drop generic packaging / unit words
+    units = {"кг", "г", "гр", "л", "мл", "шт", "упак", "упаковка", "пач", "пачка", "пачек", "бутылк", "бутылка"}
+    rest = [t for t in rest if t not in units and not any(t.startswith(u) for u in ("пач", "бутыл", "упак"))]
+    return head, " ".join(rest)
+
+
+def modifier_in_candidates(text: str, candidates: List[Dict[str, Any]]) -> Tuple[bool, str, str]:
+    """Return (found, head, modifier): does the wish's brand/modifier phrase appear in candidate names?"""
+    head, modifier = query_parts(text)
+    if not modifier:
+        return True, head, modifier
+    mod = [t for t in tokenize(modifier) if len(t) >= 3]
+    if not mod:
+        return True, head, modifier
+    cand_toks = [t for c in candidates for t in tokenize(c.get("name") or "")]
+    found = all(any(_tokens_match(mt, ct) for ct in cand_toks) for mt in mod)
+    return found, head, modifier
+
+
+def mark_brand_candidates(head: str, brand_candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Mark brand-search hits (only those that also match the wish's head noun)."""
+    out: List[Dict[str, Any]] = []
+    for c in brand_candidates or []:
+        toks = tokenize(c.get("name") or "")
+        if head and not _matches_any(head, toks):
+            continue
+        cc = dict(c)
+        cc["brand_match"] = True
+        out.append(cc)
+    return out
+
+
 def _first_match_pos(q_tok: str, c_toks: List[str]) -> Optional[int]:
     for i, ct in enumerate(c_toks):
         if _tokens_match(q_tok, ct):
@@ -128,6 +175,11 @@ def score_candidate(wish: Any, cand: Dict[str, Any]) -> Tuple[int, int, int, int
     # How many query tokens matched in candidate name
     matched = sum(1 for qt in q_toks if _matches_any(qt, c_toks))
     missing = len(q_toks) - matched
+    if cand.get("brand_match"):
+        # Catalog does not print the brand in the product name, but the brand
+        # search confirmed the item belongs to the requested brand.
+        matched = len(q_toks)
+        missing = 0
 
     # Position of the primary noun (skip leading adjectives like "куриные" -> "ножки")
     head_idx = _pick_head_index(q_toks)

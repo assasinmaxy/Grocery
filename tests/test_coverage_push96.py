@@ -425,3 +425,114 @@ def test_state_profile_docs_helpers(tmp_path):
     assert [d["message_id"] for d in st.list_profile_docs(1)] == [10, 11]
     st.remove_profile_doc(1, 10)
     assert [d["message_id"] for d in st.list_profile_docs(1)] == [11]
+
+
+def test_query_parts_and_modifier_in_candidates():
+    from grocery.ranking import query_parts, modifier_in_candidates, mark_brand_candidates
+    assert query_parts("Молоко 10 пачек северная долина") == ("молоко", "северная долина")
+    assert query_parts("мандарины") == ("мандарины", "")
+    found, head, mod = modifier_in_candidates(
+        "Молоко 10 пачек северная долина",
+        [{"name": "Молоко ультрапастеризованное 3,2%", "price": 144}],
+    )
+    assert found is False and head == "молоко" and mod == "северная долина"
+    found2, _, _ = modifier_in_candidates(
+        "Молоко северная долина",
+        [{"name": "Молоко Северная Долина 3,2%", "price": 150}],
+    )
+    assert found2 is True
+    marked = mark_brand_candidates("молоко", [
+        {"name": "Сливки 15%", "price": 100},
+        {"name": "Молоко ультрапастеризованное 3,2%", "price": 144},
+    ])
+    assert [c["name"] for c in marked] == ["Молоко ультрапастеризованное 3,2%"]
+    assert all(c.get("brand_match") for c in marked)
+
+
+def test_brand_match_candidate_ranks_first():
+    from grocery.parsing import parse_wish
+    from grocery.ranking import rank_candidates
+    w = parse_wish("Молоко 10 пачек северная долина")
+    plain = {"id": "1", "name": "Молоко 3,2%, 1 л", "price": 96, "rating": {"average": 4.9, "count": 100}}
+    branded = {"id": "2", "name": "Молоко ультрапастеризованное 3,2%", "price": 144,
+               "rating": {"average": 4.9, "count": 100}, "brand_match": True}
+    ordered, tier = rank_candidates(w, [plain, branded], [])
+    assert ordered[0]["id"] == "2"
+    assert tier == 0
+
+
+def test_purchase_searches_brand_phrase_when_missing():
+    # VkusVill hides brand in product names: bot must search by brand phrase too
+    from grocery.bot import GroceryBot
+    from grocery.parsing import Wish
+
+    calls = []
+
+    class _Prov:
+        id = "vkusvill"
+        name = "ВкусВилл"
+
+        def search(self, query, limit=10, page=1, **kw):
+            calls.append(query)
+            if page > 1:
+                return []
+            if "северная" in query.lower():
+                return [{"id": "2", "name": "Молоко ультрапастеризованное 3,2%", "price": 144,
+                         "rating": {"average": 4.9, "count": 100}}]
+            return [{"id": "1", "name": "Молоко 3,2%, 1 л", "price": 96,
+                     "rating": {"average": 4.9, "count": 100}}]
+
+        def create_cart(self, items):
+            return {"url": "https://vkusvill/1"}
+
+    api = _MiniAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": _Prov()}, api=api)
+    bot.profile(1)["stores"] = ["vkusvill"]
+    bot.state.save_message(1, 1, "u", "Молоко 10 пачек северная долина")
+    bot.run_purchase(1, trigger="command")
+    assert any("северная" in q.lower() for q in calls), calls
+    items = bot.last_cart[1]["items"]
+    assert items and items[0]["name"] == "Молоко ультрапастеризованное 3,2%"
+
+
+def test_vkusvill_search_records_availability_meta():
+    vv = VkusVillProvider()
+    vv.client.call_tool = lambda tool, args: {"data": {
+        "meta": {"personalized": False, "availability_context": {"status": "unknow"}},
+        "items": [{"id": 1, "name": "Молоко 3,2%", "price": {"current": 96}}],
+    }}
+    vv.search("молоко")
+    assert vv.last_personalized is False
+    assert vv.last_availability_status == "unknow"
+
+    vv.client.call_tool = lambda tool, args: {"data": {
+        "meta": {"personalized": True, "availability_context": {"status": "resolved"}},
+        "items": [{"id": 1, "name": "Молоко 3,2%", "price": {"current": 96}, "available_quantity": 5}],
+    }}
+    vv.search("молоко")
+    assert vv.last_personalized is True
+    assert vv.last_availability_status == "resolved"
+
+
+def test_run_warns_when_vkusvill_availability_unavailable():
+    from grocery.bot import GroceryBot
+
+    class _Prov:
+        id = "vkusvill"
+        name = "ВкусВилл"
+        last_personalized = False
+        last_availability_status = "unknow"
+
+        def search(self, query, limit=10, page=1, **kw):
+            return [{"id": 1, "name": "Молоко 3,2%", "price": 96,
+                     "rating": {"average": 4.9, "count": 100}}] if page == 1 else []
+
+        def create_cart(self, items):
+            return {"url": "https://vkusvill/1"}
+
+    api = _MiniAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"vkusvill": _Prov()}, api=api)
+    bot.profile(1)["stores"] = ["vkusvill"]
+    bot.state.save_message(1, 1, "u", "молоко")
+    bot.run_purchase(1, trigger="command")
+    assert any("наличие не проверено" in str(s) for s in api.sent), api.sent

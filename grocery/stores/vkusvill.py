@@ -70,11 +70,20 @@ class VkusVillProvider(StoreProvider):
     def __init__(self, client: Optional[MCPClient] = None, token: Optional[str] = None):
         self.client = client or MCPClient(self.url)
         self.token = token
+        # status reported by the last availability_context ("unknow" = no OAuth -> stock invisible)
+        self.last_availability_status: Optional[str] = None
+        self.last_personalized: Optional[bool] = None
 
     def search(self, query: str, limit: int = 10, page: int = 1, **filters) -> List[Dict[str, Any]]:
         res = self.client.call_tool("vkusvill_products_search", {"q": query, "limit": limit, "page": page, "mode": "full"})
         data = res.get("data", res) if isinstance(res, dict) else {}
         items = data.get("items", []) if isinstance(data, dict) else []
+        meta = data.get("meta") if isinstance(data, dict) else None
+        if isinstance(meta, dict):
+            ctx = meta.get("availability_context") or {}
+            if isinstance(ctx, dict):
+                self.last_availability_status = ctx.get("status")
+            self.last_personalized = meta.get("personalized")
         out = []
         for it in items:
             avail = _extract_availability(it)
