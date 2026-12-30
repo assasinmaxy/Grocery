@@ -30,6 +30,9 @@ class State:
         c.execute("""CREATE TABLE IF NOT EXISTS preflights(
             id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER, ts REAL,
             run_date TEXT, product_id TEXT, name TEXT, result TEXT)""")
+        c.execute("""CREATE TABLE IF NOT EXISTS reminders(
+            chat_id INTEGER, run_date TEXT, kind TEXT, ts REAL,
+            PRIMARY KEY(chat_id, run_date, kind))""")
         # migrate existing preflights table if run_date column missing
         cols = {r[1] for r in c.execute("PRAGMA table_info(preflights)").fetchall()}
         if "run_date" not in cols:
@@ -110,6 +113,21 @@ class State:
     def clear_profile_ref(self, chat_id: int):
         self.conn.execute("DELETE FROM profile_refs WHERE chat_id=?", (chat_id,))
         self.conn.commit()
+
+    def mark_reminder(self, chat_id: int, run_date: str, kind: str) -> bool:
+        """Remember that a reminder was sent; returns False if it was already sent."""
+        row = self.conn.execute(
+            "SELECT 1 FROM reminders WHERE chat_id=? AND run_date=? AND kind=?",
+            (chat_id, run_date, kind),
+        ).fetchone()
+        if row is not None:
+            return False
+        self.conn.execute(
+            "INSERT INTO reminders(chat_id, run_date, kind, ts) VALUES(?,?,?,?)",
+            (chat_id, run_date, kind, time.time()),
+        )
+        self.conn.commit()
+        return True
 
     def chat_ids(self):
         rows = self.conn.execute("SELECT DISTINCT chat_id FROM messages UNION SELECT DISTINCT chat_id FROM runs").fetchall()

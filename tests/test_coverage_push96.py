@@ -583,3 +583,38 @@ def test_unified_store_settings_navigation():
     assert "Лента — магазин по адресу" in lenta_text and "Магазин Ленты:" in lenta_text
     lenta_cbs = [b["callback_data"] for row in api.edited[-1][2]["inline_keyboard"] for b in row]
     assert "ask:address" in lenta_cbs and "addr:pick_lenta" in lenta_cbs and "menu:shops" in lenta_cbs
+
+
+def test_reminder_two_hours_before_scheduled_purchase():
+    from datetime import datetime
+    from grocery.bot import GroceryBot
+
+    api = _MiniAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", api=api)
+    p = bot.profile(1)
+    p["schedule"] = {"days": ["wed"], "time": "14:30"}
+    # Wednesday 12:30 — exactly 2 hours before scheduled purchase
+    bot.check_reminders(datetime(2026, 12, 30, 12, 30))
+    assert any("Напоминание" in t for _, t in api.sent), api.sent
+    assert "плановую" in api.sent[0][1] or "плановая" in api.sent[0][1]
+    assert any("Список продуктов пока пуст" in t for _, t in api.sent)
+
+    # Repeated check in the same window does not spam
+    before = len(api.sent)
+    bot.check_reminders(datetime(2026, 12, 30, 13, 15))
+    assert len(api.sent) == before
+
+    # 3 hours before — no reminder yet
+    api2 = _MiniAPI()
+    bot2 = GroceryBot(token="x", db_path=":memory:", api=api2)
+    bot2.profile(2)["schedule"] = {"days": ["wed"], "time": "14:30"}
+    bot2.check_reminders(datetime(2026, 12, 30, 11, 15))
+    assert api2.sent == []
+
+    # With products already in the list — different wording
+    api3 = _MiniAPI()
+    bot3 = GroceryBot(token="x", db_path=":memory:", api=api3)
+    bot3.profile(3)["schedule"] = {"days": ["wed"], "time": "14:30"}
+    bot3.state.save_message(3, 1, "u", "молоко")
+    bot3.check_reminders(datetime(2026, 12, 30, 13, 30))
+    assert any("допишите" in t for _, t in api3.sent), api3.sent

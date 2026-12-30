@@ -2535,6 +2535,46 @@ class GroceryBot:
         t.start()
         return t
 
+    def check_reminders(self, now: Optional[datetime] = None):
+        """Send a reminder 2 hours before the scheduled purchase to fill the product list."""
+        from datetime import timedelta
+        for chat_id in set(self.profiles.keys()) | set(self.state.chat_ids()):
+            p = self.profile(chat_id)
+            cnow = self._now_for_chat(p, now)
+            sch = p.get("schedule") or {}
+            days = set(sch.get("days") or [])
+            hm = sch.get("time") or ""
+            if not days or not hm:
+                continue
+            try:
+                hh, mm = [int(x) for x in hm.split(":")[:2]]
+            except ValueError:
+                continue
+            try:
+                lead_hours = float((p.get("remind_before_hours") if p.get("remind_before_hours") is not None else 2))
+            except (TypeError, ValueError):
+                lead_hours = 2.0
+            for delta_days in range(0, 8):
+                d = cnow + timedelta(days=delta_days)
+                if d.strftime("%a").lower()[:3] not in days:
+                    continue
+                run_at = d.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                diff_h = (run_at - cnow).total_seconds() / 3600.0
+                if 0 < diff_h <= lead_hours:
+                    run_date = str(run_at.date())
+                    if not self.state.mark_reminder(chat_id, run_date, "before_order"):
+                        break
+                    has_items = bool(self.state.get_messages(chat_id))
+                    text = (
+                        f"Напоминание: через {int(round(diff_h))} ч плановая закупка ({run_at.strftime('%H:%M')}). "
+                        + ("Проверьте список продуктов — допишите недостающее в чат."
+                           if has_items else
+                           "Список продуктов пока пуст — напишите продукты в чат.")
+                    )
+                    self.audit.log("reminder_sent", {"run_date": run_date, "hours": round(diff_h, 2), "has_items": has_items}, chat_id=chat_id)
+                    self.send(chat_id, text)
+                break
+
     def check_preflight(self, now: Optional[datetime] = None):
         """Fire preflight when the next scheduled run is <= hours_before away."""
         from datetime import timedelta
@@ -2573,6 +2613,7 @@ class GroceryBot:
                     last_sched_check = now_ts
                     try:
                         self.check_schedule()
+                        self.check_reminders()
                         self.check_preflight()
                     except Exception:
                         traceback.print_exc()
