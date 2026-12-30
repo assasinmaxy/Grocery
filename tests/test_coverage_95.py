@@ -542,10 +542,18 @@ def test_oauth_manager_missing_creds_and_bad_state():
 
 
 def test_default_profile_forbids_365_dney():
-    from grocery.profile import new_profile
+    from grocery.profile import new_profile, from_yaml, to_yaml, REMOVED_PROFILE_KEYS
     p = new_profile(1)
-    assert "365 дней" in p["blacklist_brands"]
+    # 365 дней is enforced via manifest only (blacklist_brands was a duplicate and is removed)
+    assert "blacklist_brands" not in p
     assert any(m["item"] == "365 дней" and m["level"] == "forbidden" for m in p["manifest"])
+    # Old profiles with legacy keys are cleaned on load and on save
+    legacy_yaml = to_yaml(p) + "\nblacklist_brands:\n- 365 дней\nhistory_window_days: 7\npreferred_brands: []\n"
+    loaded = from_yaml(legacy_yaml)
+    for k in REMOVED_PROFILE_KEYS:
+        assert k not in loaded, k
+    saved = to_yaml({**p, "history_window_days": 7, "blacklist_brands": ["x"]})
+    assert "history_window_days" not in saved and "blacklist_brands" not in saved
     # Ranking filters out 365 дней by default
     w = parse_wish("молоко")
     cands = [
