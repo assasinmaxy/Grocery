@@ -757,3 +757,106 @@ def test_lenta_nearest_store_by_format(monkeypatch):
     lp.client = FakeClient()
     hub = lp.nearest_store(55.75, 37.61, fmt="super", city="Москва")
     assert hub is not None and hub["store_id"] == 10 and hub["format"] == "super"
+
+
+def test_lenta_candidate_hubs_and_worst_stock():
+    from grocery.stores.lenta import LentaProvider
+    lp = LentaProvider()
+
+    stock_map = {1634: 75, 291: 0, 293: 0, 398: 4}
+
+    class FakeClient:
+        def call_tool(self, tool, args):
+            if tool == "storefront_product_details":
+                sid = int(args.get("storeId"))
+                return {"data": {"item": {"id": args.get("id"), "stock": stock_map.get(sid, 0)}}}
+            if tool == "storefront_resolve_store":
+                return {"data": {"hubs": [{"storeId": 1634, "format": "hyper", "address": "х", "distance": 4000}]}}
+            return {"data": {}}
+
+    lp.client = FakeClient()
+    lp.set_candidates([1634, 291, 293, 398])
+    assert lp.stock_across_candidates(10) == {1634: 75, 291: 0, 293: 0, 398: 4}
+    assert lp.worst_stock(10) == 0
+
+    lp.set_candidates([1634])
+    assert lp.worst_stock(10) == 75
+
+    lp.set_candidates([])
+    assert lp.worst_stock(10) == -1
+
+
+def test_lenta_nearest_stores_combines_zone_and_list():
+    from grocery.stores.lenta import LentaProvider
+    lp = LentaProvider()
+
+    stores = [
+        {"id": "1634", "type": "hypermarket", "address": "Головинское", "latitude": 55.85, "longitude": 37.50},
+        {"id": "0291", "type": "hypermarket", "address": "Бибиревская", "latitude": 55.888, "longitude": 37.60},
+        {"id": "0293", "type": "hypermarket", "address": "Дмитровское 116Д", "latitude": 55.90, "longitude": 37.55},
+    ]
+
+    class FakeClient:
+        def call_tool(self, tool, args):
+            if tool == "storefront_resolve_store":
+                if args.get("storeCode"):
+                    code = int(args["storeCode"])
+                    return {"data": {"hubs": [{"storeId": code, "format": "hyper", "address": "x"}]}}
+                return {"data": {"hubs": [{"storeId": 1634, "format": "hyper", "address": "Головинское", "distance": 4026}]}}
+            if tool == "storefront_stores_list":
+                return {"data": {"total": 3, "items": stores}}
+            return {"data": {}}
+
+    lp.client = FakeClient()
+    hubs = lp.nearest_stores(55.86, 37.545, fmt="hyper", limit=3, city="Москва")
+    ids = [h["store_id"] for h in hubs]
+    assert ids[0] == 1634
+    assert set(ids) == {1634, 291, 293}
+
+
+def test_lenta_run_swaps_item_missing_in_one_candidate_hub():
+    from grocery.bot import GroceryBot
+
+    class _Lenta:
+        id = "lenta"
+        name = "Лента"
+        candidate_store_ids = [1634, 293]
+
+        def __init__(self):
+            self.location = {}
+
+        def set_location(self, **kw):
+            self.location = kw
+
+        def nearest_store(self, lat, lon, fmt="", city=None):
+            return {"store_id": 1634, "format": "hyper", "address": "x", "distance": 1}
+
+        def search(self, query, limit=10, page=1, **kw):
+            if page > 1:
+                return []
+            if "картофель" in query.lower():
+                return [
+                    {"id": 1, "name": "Картофель, весовой", "price": 42.89, "rating": {"average": 4.6, "count": 100}},
+                    {"id": 2, "name": "Картофель белый мытый, весовой", "price": 40.0, "rating": {"average": 4.5, "count": 80}},
+                ]
+            return []
+
+        def stock_across_candidates(self, item_id):
+            return {1634: 5, 293: 0} if int(item_id) == 1 else {1634: 10, 293: 25}
+
+        def worst_stock(self, item_id):
+            return min(v for v in self.stock_across_candidates(item_id).values() if v >= 0)
+
+        def create_cart(self, items):
+            return {"url": "https://lenta/1"}
+
+    api = _MiniAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _Lenta()}, api=api)
+    p = bot.profile(1)
+    p["stores"] = ["lenta"]
+    p["lenta_format"] = "hyper"
+    p["lenta_lat"], p["lenta_lon"] = 55.86, 37.545
+    bot.state.save_message(1, 1, "u", "Картофель весовой")
+    bot.run_purchase(1, trigger="command")
+    items = bot.last_cart[1]["items"]
+    assert items and items[0]["name"] == "Картофель белый мытый, весовой"

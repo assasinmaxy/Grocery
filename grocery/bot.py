@@ -1326,6 +1326,16 @@ class GroceryBot:
                         store_id = hub.get("store_id")
                 except Exception:
                     traceback.print_exc()
+            if lat is not None and lon is not None and hasattr(lenta, "nearest_stores"):
+                try:
+                    hubs = lenta.nearest_stores(lat, lon, fmt=fmt, limit=4, city=infer_city(p.get("address") or ""))
+                    ids = [h.get("store_id") for h in hubs if h.get("store_id")]
+                    if store_id and store_id not in ids:
+                        ids = [store_id] + ids
+                    if hasattr(lenta, "set_candidates"):
+                        lenta.set_candidates(ids)
+                except Exception:
+                    traceback.print_exc()
             lenta.set_location(store_id=store_id, latitude=lat, longitude=lon)
 
     def _update_progress(self, chat_id: int, progress_mid: Optional[int], text: str) -> Optional[int]:
@@ -1687,6 +1697,58 @@ class GroceryBot:
                             if it["key"] == k and it.get("tier", 0) < 3:
                                 it["tier"] = 3
 
+        # Lenta: the website may pick a different nearby hub of the same format, so an item
+        # must be in stock in ALL candidate hubs. Otherwise swap to an available alternative.
+        lenta_prov = self.providers.get("lenta")
+        if lenta_prov is not None and "lenta" in picks and hasattr(lenta_prov, "worst_stock"):
+            cands_ids = getattr(lenta_prov, "candidate_store_ids", None) or []
+            if len(cands_ids) > 1:
+                self._update_progress(chat_id, progress_mid, "Сборка корзины: проверка остатков по ближайшим магазинам...")
+                for idx_it in range(len(picks["lenta"])):
+                    it = picks["lenta"][idx_it]
+                    try:
+                        worst = lenta_prov.worst_stock(it.get("id"))
+                    except Exception:
+                        worst = -1
+                    if worst == 0:
+                        self.audit.log("lenta_hub_stock_missing", {
+                            "name": it.get("name"), "id": it.get("id"),
+                            "candidates": lenta_prov.stock_across_candidates(it.get("id")),
+                        }, chat_id=chat_id)
+                        w_match = next((w for w in wishes if self._wish_key(w) == it.get("key")), None)
+                        try:
+                            cands_all = self._search_pool(lenta_prov, it.get("wish_text") or it.get("wish_name") or it.get("name"), pool)
+                        except Exception:
+                            cands_all = []
+                        best_alt = None
+                        for c in cands_all:
+                            if c.get("id") == it.get("id"):
+                                continue
+                            try:
+                                if lenta_prov.worst_stock(c.get("id")) != 0:
+                                    best_alt = c
+                                    break
+                            except Exception:
+                                best_alt = c
+                                break
+                        if best_alt is not None:
+                            price = best_alt.get("price") or 0
+                            q_amt = compute_order_qty(w_match, best_alt) if w_match else it.get("q", 1)
+                            picks["lenta"][idx_it] = {
+                                **it,
+                                "id": best_alt["id"], "name": best_alt.get("name"), "price": price,
+                                "q": q_amt, "url": best_alt.get("url"), "image": best_alt.get("image") or "",
+                            }
+                            self.audit.log("lenta_hub_stock_swap", {
+                                "old": it.get("name"), "new": best_alt.get("name"),
+                                "candidates": lenta_prov.stock_across_candidates(best_alt["id"]),
+                            }, chat_id=chat_id)
+                        else:
+                            # Nothing covers all hubs — drop the item so the cart stays orderable
+                            picks["lenta"] = [x for x in picks["lenta"] if x.get("key") != it.get("key")]
+                            self.audit.log("lenta_hub_stock_drop", {"name": it.get("name")}, chat_id=chat_id)
+                            break
+                totals["lenta"] = sum((x.get("price") or 0) * (x.get("q") or 1) for x in picks["lenta"])
         self._update_progress(chat_id, progress_mid, "Сборка корзины: расчёт корзин...")
         need_cart_check = (
             used_llm_parse
