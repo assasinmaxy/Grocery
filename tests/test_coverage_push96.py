@@ -909,3 +909,113 @@ def test_lenta_banned_store_skipped_by_nearest_store():
     # both banned -> fall back to MCP hub anyway (no other option)
     h3 = lp.nearest_store(55.8606, 37.5452, fmt="hyper", city="Москва", banned_ids=[1634, 293])
     assert h3["store_id"] == 1634
+
+
+def test_single_store_missing_all_does_not_ask_to_choose_store():
+    """With only Lenta enabled there is no point asking 'Выберите магазин'."""
+    from grocery.bot import GroceryBot
+
+    class _Prov:
+        id = "lenta"
+        name = "Лента"
+
+        def search(self, query, limit=10, page=1, **kw):
+            return [{"id": "1", "name": "Другой товар", "price": 100,
+                     "rating": {"average": 4.5, "count": 10}}] if page == 1 else []
+
+        def create_cart(self, items):
+            return {"url": "https://lenta.com/basket/?share_id=1"}
+
+    api = _MiniAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _Prov()}, api=api)
+    bot.profile(1)["stores"] = ["lenta"]
+    bot.profile(1)["question_level"] = "critical"
+    bot.state.save_message(1, 1, "u", "Сыр пармезан")
+    bot.run_purchase(1, trigger="command")
+    texts = [str(e[1]) for e in api.sent]
+    # No "Выберите магазин" question and a cart link is sent instead
+    assert not any("Выберите магазин" in t for t in texts), texts
+    assert any("share_id" in t or "lenta.com" in t for t in texts), texts
+
+
+def test_rebuild_deletes_previous_cart_link_and_status_and_reasks():
+    """Second iteration: old cart link + status message removed, new question asked."""
+    from grocery.bot import GroceryBot
+
+    class _API:
+        def __init__(self):
+            self.sent = []
+            self.deleted = []
+            self._mid = 500
+
+        def call_json(self, method, params=None):
+            params = params or {}
+            if method == "deleteMessage":
+                self.deleted.append(params.get("message_id"))
+                return {"ok": True}
+            return {"ok": True, "result": {"message_id": params.get("message_id", 1)}}
+
+        def send_message(self, chat_id, text, **kw):
+            self._mid += 1
+            self.sent.append((self._mid, text, kw.get("reply_markup")))
+            return {"ok": True, "result": {"message_id": self._mid}}
+
+        def get_chat(self, chat_id):
+            return {}
+
+        def send_document(self, *a, **k):
+            return {"ok": True, "result": {"message_id": 1}}
+
+    class _Lenta:
+        id = "lenta"
+        name = "Лента"
+
+        def __init__(self):
+            self.store_id = 1634
+
+        def set_location(self, **kw):
+            self.store_id = kw.get("store_id") or self.store_id
+
+        def nearest_store(self, lat, lon, fmt="", city=None, banned_ids=None):
+            for sid in (1634, 291, 293):
+                if sid not in set(banned_ids or []):
+                    return {"store_id": sid, "format": "hyper", "address": f"адрес {sid}",
+                            "distance": 4000, "label": f"Гипер {sid}"}
+            return None
+
+        def search(self, query, limit=10, page=1, **kw):
+            return [{"id": "1", "name": "Сыр", "price": 300,
+                     "rating": {"average": 4.8, "count": 10}}] if page == 1 else []
+
+        def create_cart(self, items):
+            return {"url": f"https://lenta.com/basket/?share_id=s{self.store_id}"}
+
+    api = _API()
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _Lenta()}, api=api)
+    p = bot.profile(1)
+    p["stores"] = ["lenta"]
+    p["lenta_format"] = "hyper"
+    p["lenta_lat"], p["lenta_lon"] = 55.8606578, 37.5452889
+    p["lenta_active_hub"] = {"store_id": 1634, "label": "Гипер 1634", "address": "адрес 1634"}
+    bot.state.save_message(1, 1, "u", "Сыр")
+    bot.run_purchase(1, trigger="command")
+    link_mid = api.sent[0][0]
+    q_mid = api.sent[-1][0]
+    assert "В корзине Ленты всё есть" in api.sent[-1][1]
+    api.sent.clear()
+    api.deleted.clear()
+
+    bot.handle_callback({"id": "c1", "data": "lenta_check:missing",
+                         "message": {"chat": {"id": 1}, "message_id": q_mid}})
+    # Previous link and question are deleted, plus the temporary "Понял..." note
+    assert link_mid in api.deleted and q_mid in api.deleted
+    texts = [str(e[1]) for e in api.sent]
+    assert any("В корзине Ленты всё есть" in t for t in texts), texts
+    # Second iteration used the next store (1634 banned -> 291); link is url-encoded via /go
+    import urllib.parse as _up
+    assert any("s291" in _up.unquote(t) for t in texts), texts
+    # Temporary "Понял..." note is removed too
+    assert any(m for m in api.deleted if m not in (q_mid, link_mid)), api.deleted
+    assert [b["store_id"] for b in bot.profile(1)["lenta_banned_stores"]] == [1634]
+    # And a third iteration is possible (question is pending again)
+    assert (bot.pending.get(1) or {}).get("kind") == "lenta_check"

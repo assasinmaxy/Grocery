@@ -76,6 +76,8 @@ class GroceryBot:
         self._last_sched: Dict[int, str] = {}
         self._last_preflight: Dict[int, str] = {}
         self._last_menu_msg: Dict[int, int] = {}
+        self._cart_msg_ids: Dict[int, List[int]] = {}
+        self._rebuild_msg_ids: Dict[int, List[int]] = {}
         self._profile_lock = threading.RLock()
 
     # ---------- profile ----------
@@ -725,6 +727,17 @@ class GroceryBot:
             body = "Стоп-лист магазинов Ленты (нажмите на магазин, чтобы удалить из стоп-листа):"
         return self._render(chat_id, body, {"inline_keyboard": rows}, edit_message_id)
 
+    def _ask_lenta_stock_check(self, chat_id: int, links, wishes_dicts: list):
+        """After sending a Lenta cart link ask whether every item was in stock."""
+        if not any(sid == "lenta" for sid, _u, _t in (links or [])):
+            return
+        kb = {"inline_keyboard": [[
+            {"text": "Всё в наличии", "callback_data": "lenta_check:ok"},
+            {"text": "Есть отсутствующие", "callback_data": "lenta_check:missing"},
+        ]]}
+        self.pending[chat_id] = {"kind": "lenta_check", "wishes": list(wishes_dicts or [])}
+        self.send(chat_id, "В корзине Ленты всё есть в наличии или часть товаров отмечена как «закончился»?", reply_markup=kb)
+
     def _rebuild_after_ban(self, chat_id: int, wishes: list):
         """Re-run the purchase with the banned hub (falls back to the next nearest store)."""
         from .parsing import Wish
@@ -915,8 +928,17 @@ class GroceryBot:
             p.pop("lenta_active_hub", None)
             self.save_profile(chat_id, p)
             wishes = pend.get("wishes") or []
-            self.send(chat_id, "Понял. Этот магазин добавлен в стоп-лист — собираю корзину заново с другим гипером…")
+            # Remove the previous iteration's cart link message and question so the
+            # chat only keeps the fresh rebuild output.
+            for old_mid in self._cart_msg_ids.pop(chat_id, []) or []:
+                self._delete_message(chat_id, old_mid)
+            res = self.send(chat_id, "Понял. Этот магазин добавлен в стоп-лист — собираю корзину заново с другим гипером…")
+            note_mid = None
+            if isinstance(res, dict):
+                note_mid = (res.get("result") or {}).get("message_id")
             self._rebuild_after_ban(chat_id, wishes)
+            if note_mid:
+                self._delete_message(chat_id, note_mid)
             return
         if data.startswith("lenta_ban:"):
             act = data.split(":", 1)[1].strip()
@@ -946,6 +968,7 @@ class GroceryBot:
                     else:
                         warnings.append(f"{self.providers[sid].name}: корзина не создана")
                     self.send_run(chat_id, links, warnings, pend.get("mode", "A"), pend.get("S", 0), pend.get("trigger", "choose"))
+                    self._ask_lenta_stock_check(chat_id, links, pend.get("wishes") or [])
                 except Exception as e:
                     self.send(chat_id, f"Ошибка создания корзины: {e}")
             return
@@ -1822,14 +1845,16 @@ class GroceryBot:
         missing_all = all(bool(missing.get(s)) for s in stores if s in totals)
         # mode selection
         S = min(totals.values())
-        if missing_all and S <= p["switch_threshold"]:
+        usable = [sid for sid in totals if picks.get(sid)]
+        if missing_all and S <= p["switch_threshold"] and len(usable) > 1:
             lines = ["Полной корзины нет ни в одном магазине:"]
             for sid in totals:
                 if missing.get(sid):
                     lines.append(f"{self.providers[sid].name}: не нашлось — {', '.join(missing[sid])}")
             kb = {"inline_keyboard": [[{"text": self.providers[sid].name, "callback_data": f"choose:{sid}"} for sid in totals]]}
             self.pending[chat_id] = {"kind": "choose", "trigger": trigger, "picks": picks, "totals": totals,
-                                     "mode": "A", "S": S, "missing": missing}
+                                     "mode": "A", "S": S, "missing": missing,
+                                     "wishes": [w.to_dict() if hasattr(w, "to_dict") else dict(w.__dict__) for w in wishes]}
             self.send(chat_id, "\n".join(lines) + "\nВыберите магазин:", reply_markup=kb)
             return
         if S <= p["switch_threshold"]:
@@ -1964,15 +1989,9 @@ class GroceryBot:
         self.last_cart[chat_id] = {"items": [{"name": it.get("name"), "key": it.get("key"), "id": it.get("id"),
                                                "q": it.get("q"), "price": it.get("price")} for sid in picks for it in picks[sid]],
                                     "wishes": [w.to_dict() if hasattr(w, "to_dict") else dict(w.__dict__) for w in wishes]}
-        # Ask the user whether all Lenta items are in stock (Lenta website may pick
-        # another hub than the one MCP gave us -> some SKUs can be "закончился").
-        if any(sid == "lenta" for sid, _u, _t in links):
-            kb = {"inline_keyboard": [[
-                {"text": "Всё в наличии", "callback_data": "lenta_check:ok"},
-                {"text": "Есть отсутствующие", "callback_data": "lenta_check:missing"},
-            ]]}
-            self.pending[chat_id] = {"kind": "lenta_check", "wishes": [w.to_dict() if hasattr(w, "to_dict") else dict(w.__dict__) for w in wishes]}
-            self.send(chat_id, "В корзине Ленты всё есть в наличии или часть товаров отмечена как «закончился»?", reply_markup=kb)
+        self._ask_lenta_stock_check(
+            chat_id, links,
+            [w.to_dict() if hasattr(w, "to_dict") else dict(w.__dict__) for w in wishes])
 
     def build_question_items(self, chat_id: int, wishes, picks, alternatives_by_key: Optional[Dict[str, List[dict]]] = None) -> List[dict]:
         """Build structured clarification cards for inline Да / Нет / Замена buttons."""
@@ -2303,10 +2322,16 @@ class GroceryBot:
             lines.append("")
             lines.append(f"<i>{hint_text}</i>")
         text = "\n".join(lines)
+        res = None
         try:
-            self.send(chat_id, text, parse_mode="HTML")
+            res = self.send(chat_id, text, parse_mode="HTML")
         except TypeError:
-            self.send(chat_id, text)
+            res = self.send(chat_id, text)
+        mid = None
+        if isinstance(res, dict):
+            mid = (res.get("result") or {}).get("message_id")
+        if mid:
+            self._cart_msg_ids.setdefault(chat_id, []).append(mid)
         saved_warnings = list(w_list) + ([hint_text] if has_hint else [])
         self.state.add_run(chat_id, trigger, "done", mode, total, [l[1] for l in links], saved_warnings)
 
