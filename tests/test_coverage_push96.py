@@ -1347,3 +1347,30 @@ def test_reset_deletes_user_messages_of_all_authors_in_buffer():
     assert 500 not in api.deleted
     assert 900000 not in api.deleted
     assert bot.state.get_messages(1) == []
+
+
+def test_send_run_lists_only_missing_items_no_substitutions():
+    from grocery.bot import GroceryBot
+    from grocery.parsing import parse_wish
+
+    api = _ProbeAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": type("P", (), {"id": "lenta", "name": "Лента"})()}, api=api)
+    bot.profile(1)["stores"] = ["lenta"]
+    w_ok = parse_wish("Молоко")
+    w_miss = parse_wish("Батон")
+    picks = {"lenta": [{"name": "Молоко 950г", "key": bot._wish_key(w_ok), "q": 1, "price": 92.99}]}
+    wants = "Проверь, какие позиции"
+    import grocery.llm as _llm
+    assert "ОТСУТСТВУЮТ" in _llm.LLMClient.check_cart.__doc__ if _llm.LLMClient.check_cart.__doc__ else True
+
+    warnings = ["«Сервилат» → Колбаса: не нашли точного совпадения.",
+                "Томаты «Рамм» заменены на тепличные весовые без указания сорта.",
+                "Вместо газированной воды в корзине минеральная вода «Архыз Vita»."]
+    bot.pending_finalize[1] = {"picks": picks, "wishes": [w_ok, w_miss], "warnings": list(warnings),
+                               "llm_warnings": [], "trigger": "command", "pending_qids": set()}
+    bot.providers["lenta"].create_cart = lambda items: {"url": "https://lenta/1"}
+    bot._finalize_purchase(1)
+    texts = [t for _, t, *_ in [(m[0], m[1]) + tuple(m[2:]) for m in api.sent]]
+    joined = "\n".join(str(x) for x in texts)
+    assert "Нет в корзине: Батон." in joined
+    assert "Сервилат" not in joined and "заменены" not in joined and "Вместо" not in joined

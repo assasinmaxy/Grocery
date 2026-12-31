@@ -2114,6 +2114,21 @@ class GroceryBot:
                                 links.append((sid, cart["url"], sums.get(sid, 0)))
                         except Exception as e:
                             warnings.append(f"{self.providers[sid].name}: ошибка корзины ({e})")
+        # Show only what is missing from the cart; replacement notes are noise for the user.
+        warnings = [w for w in warnings if not self._is_substitution_warning(str(w))]
+        missing_names: List[str] = []
+        for w in wishes:
+            wk = self._wish_key(w)
+            if not any(it.get("key") == wk for items in picks.values() for it in items):
+                nm = (w.name or w.text or "").strip()
+                if nm and nm not in missing_names:
+                    missing_names.append(nm)
+        if missing_names:
+            # llm check now returns just the missing item names -> fold them into one line
+            low_missing = " ".join(missing_names).lower()
+            warnings = [w for w in warnings
+                        if not (str(w).strip().lower() in low_missing and len(str(w).strip()) <= 60)]
+            warnings.append("Нет в корзине: " + ", ".join(missing_names) + ".")
         self.audit.log("run_finalized", {
             "mode": mode, "total": S, "links": [{"store": s, "url": u, "sum": t} for s, u, t in links],
             "warnings": warnings,
@@ -2414,6 +2429,12 @@ class GroceryBot:
     def _wish_key(w) -> str:
         return "|".join([(w.name or "").lower(), str(w.weight), str(w.weight_unit), (w.brand or "").lower(),
                          str(w.fat), str(w.max_price)])
+
+    @staticmethod
+    def _is_substitution_warning(text: str) -> bool:
+        """True for "X replaced by Y" style notes that should not be shown in the cart message."""
+        low = (text or "").lower()
+        return ("замен" in low) or ("вместо" in low) or ("не нашли точного совпадения" in low)
 
     def update_manifest(self, chat_id: int, wishes):
         p = self.profile(chat_id)
