@@ -1719,7 +1719,8 @@ class GroceryBot:
                     miss.append(w.name)
                     continue
                 wkey = self._wish_key(w)
-                candidates_by_key[wkey] = (w, ordered[:15], best_tier)
+                # TEMP: pass the whole ranked pool (up to search_pool_size) to the LLM
+                candidates_by_key[wkey] = (w, ordered[:max(pool, 15)], best_tier)
 
             # Optional single batch LLM call to pick the best candidate out of top-15 for this store
             llm_choices: Dict[str, Optional[int]] = {}

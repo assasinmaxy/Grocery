@@ -1374,3 +1374,40 @@ def test_send_run_lists_only_missing_items_no_substitutions():
     joined = "\n".join(str(x) for x in texts)
     assert "Нет в корзине: Батон." in joined
     assert "Сервилат" not in joined and "заменены" not in joined and "Вместо" not in joined
+
+
+def test_llm_gets_whole_candidate_pool_not_top15():
+    from grocery.bot import GroceryBot
+    from grocery.parsing import parse_wish
+
+    class _Prov:
+        id = "lenta"
+        name = "Лента"
+
+        def search(self, query, limit=10, page=1, **kw):
+            if page != 1:
+                return []
+            return [{"id": i, "name": f"Молоко {i}", "price": 90 + i,
+                     "rating": {"average": 4.5, "count": 10}} for i in range(50)]
+
+        def create_cart(self, items):
+            return {"url": "https://lenta/1"}
+
+    class _LLM:
+        seen = []
+
+        def expand_queries(self, names):
+            return list(names)
+
+        def choose_candidates_batch(self, items):
+            _LLM.seen.extend(len(it["candidates"]) for it in items)
+            return {}
+
+    api = _ProbeAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _Prov()}, api=api, llm=_LLM())
+    p = bot.profile(1)
+    p["stores"] = ["lenta"]
+    p["search_pool_size"] = 50
+    bot.state.save_message(1, 1, "u", "молоко")
+    bot.run_purchase(1, trigger="command")
+    assert _LLM.seen and _LLM.seen[0] == 50
