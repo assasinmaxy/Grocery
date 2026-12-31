@@ -1411,3 +1411,41 @@ def test_llm_gets_whole_candidate_pool_not_top15():
     bot.state.save_message(1, 1, "u", "молоко")
     bot.run_purchase(1, trigger="command")
     assert _LLM.seen and _LLM.seen[0] == 50
+
+
+def test_llm_selection_batches_of_five_wishes():
+    from grocery.bot import GroceryBot
+
+    class _Prov:
+        id = "lenta"
+        name = "Лента"
+
+        def search(self, query, limit=10, page=1, **kw):
+            if page != 1:
+                return []
+            return [{"id": i, "name": f"{query} {i}", "price": 90 + i,
+                     "rating": {"average": 4.5, "count": 10}} for i in range(12)]
+
+        def create_cart(self, items):
+            return {"url": "https://lenta/1"}
+
+    class _LLM:
+        batches = []
+
+        def expand_queries(self, names):
+            return list(names)
+
+        def choose_candidates_batch(self, items):
+            _LLM.batches.append([it["wish"] for it in items])
+            return {}
+
+    api = _ProbeAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", providers={"lenta": _Prov()}, api=api, llm=_LLM())
+    p = bot.profile(1)
+    p["stores"] = ["lenta"]
+    p["search_pool_size"] = 12
+    for i, name in enumerate(["молоко", "хлеб", "сыр", "яйцо", "сметана", "кефир", "творог"]):
+        bot.state.save_message(1, 100 + i, "u", name)
+    bot.run_purchase(1, trigger="command")
+    sizes = [len(b) for b in _LLM.batches]
+    assert sizes == [5, 2], sizes

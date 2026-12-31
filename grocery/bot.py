@@ -1722,24 +1722,29 @@ class GroceryBot:
                 # TEMP: pass the whole ranked pool (up to search_pool_size) to the LLM
                 candidates_by_key[wkey] = (w, ordered[:max(pool, 15)], best_tier)
 
-            # Optional single batch LLM call to pick the best candidate out of top-15 for this store
+            # Batch LLM selection: send wishes in chunks of 5 to keep each request small
             llm_choices: Dict[str, Optional[int]] = {}
             if self.llm and candidates_by_key and hasattr(self.llm, "choose_candidates_batch"):
-                try:
-                    self.llm_calls += 1
-                    batch_payload = [
-                        {
-                            "key": wk,
-                            "wish": w_obj.text or w_obj.name,
-                            "store": sid,
-                            "candidates": [{"name": c.get("name"), "price": c.get("price")} for c in cands],
-                        }
-                        for wk, (w_obj, cands, _bt) in candidates_by_key.items()
-                    ]
-                    llm_choices = self.llm.choose_candidates_batch(batch_payload) or {}
-                    self.audit.log("llm_choose_batch", {"store": sid, "choices": llm_choices}, chat_id=chat_id)
-                except Exception:
-                    traceback.print_exc()
+                batch_payload = [
+                    {
+                        "key": wk,
+                        "wish": w_obj.text or w_obj.name,
+                        "store": sid,
+                        "candidates": [{"name": c.get("name"), "price": c.get("price")} for c in cands],
+                    }
+                    for wk, (w_obj, cands, _bt) in candidates_by_key.items()
+                ]
+                chunk_size = 5
+                for i in range(0, len(batch_payload), chunk_size):
+                    chunk = batch_payload[i:i + chunk_size]
+                    try:
+                        self.llm_calls += 1
+                        part = self.llm.choose_candidates_batch(chunk) or {}
+                        llm_choices.update(part)
+                        self.audit.log("llm_choose_batch", {"store": sid, "batch": i // chunk_size + 1,
+                                                            "choices": part}, chat_id=chat_id)
+                    except Exception:
+                        traceback.print_exc()
 
             for w in wishes:
                 wkey = self._wish_key(w)
