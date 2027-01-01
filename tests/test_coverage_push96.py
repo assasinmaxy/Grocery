@@ -1449,3 +1449,46 @@ def test_llm_selection_batches_of_five_wishes():
     bot.run_purchase(1, trigger="command")
     sizes = [len(b) for b in _LLM.batches]
     assert sizes == [5, 2], sizes
+
+
+def test_llm_uses_large_token_budget_and_compact_prompts():
+    import grocery.llm as _llm
+
+    class _Client(_llm.LLMClient):
+        def __init__(self):
+            super().__init__(base_url="http://x", api_key="k", model="m")
+            self.sent = []
+
+        def chat(self, messages, temperature=0.0, max_tokens=32768, response_format=None):
+            self.sent.append({"messages": messages, "max_tokens": max_tokens})
+            return '{"k1": {"index": 0, "match_pct": 90}}'
+
+    c = _Client()
+    c.choose_candidates_batch([{"key": "k1", "wish": "сыр", "store": "lenta",
+                                "candidates": [{"name": "Сыр", "price": 100}]}])
+    call = c.sent[-1]
+    assert call["max_tokens"] == 32768
+    payload = json.loads(call["messages"][1]["content"])
+    cand = payload["items"][0]["candidates"][0]
+    assert set(cand) == {"i", "name"}  # price dropped
+    assert "store" not in payload["items"][0]
+    assert "reason" not in call["messages"][0]["content"].split("Верни СТРОГО")[-1]
+
+
+def test_parse_wishes_prompt_drops_unused_fields():
+    import grocery.llm as _llm
+
+    class _Client(_llm.LLMClient):
+        def __init__(self):
+            super().__init__(base_url="http://x", api_key="k", model="m")
+            self.sys = None
+
+        def chat(self, messages, **kw):
+            self.sys = messages[0]["content"]
+            return '[{"name": "сыр", "qty": 1, "unit": "шт", "source_message_id": 1}]'
+
+    c = _Client()
+    rows = c.parse_wishes([{"message_id": 1, "text": "сыр"}])
+    assert rows[0]["name"] == "сыр"
+    for dropped in ("position_id", "only_exact", "allow_substitute"):
+        assert dropped not in c.sys

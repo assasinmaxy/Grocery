@@ -23,7 +23,7 @@ class LLMClient:
 
     # ---------- low level ----------
     def chat(self, messages: List[Dict[str, str]], temperature: float = 0.0,
-             max_tokens: int = 4096, response_format: dict | None = None) -> str:
+             max_tokens: int = 32768, response_format: dict | None = None) -> str:
         if not self.api_key:
             raise LLMError("LLM_API_KEY is not set")
         payload = {"model": self.model, "messages": messages, "temperature": temperature,
@@ -97,9 +97,9 @@ class LLMClient:
         sys = ("Ты разбираешь сообщения из семейного чата в структурированные заявки на продукты. "
                "Одно сообщение — обычно один продукт (может быть несколько через запятую — тогда "
                "НЕСКОЛЬКО заявок из одного сообщения). Верни строго JSON-массив объектов со схемой: "
-               "[{name, qty, unit, weight, weight_unit, brand, fat, max_price, allow_substitute, "
-               "only_exact, position_id, source_message_id}]. Поля, которых нет, — null. "
-               "Числа — числами. Не выдумывай. Никаких пояснений вне JSON.")
+               "[{name, qty, unit, weight, weight_unit, brand, fat, max_price, source_message_id}]. "
+               "Поля, которых нет, — null. Числа — числами. Не выдумывай. "
+               "Никаких пояснений вне JSON.")
         item = {"messages": messages}
         raw = self.chat([{"role": "system", "content": sys},
                          {"role": "user", "content": json.dumps(item, ensure_ascii=False)}])
@@ -191,7 +191,7 @@ class LLMClient:
         raw = self.chat([
             {"role": "system", "content": sys},
             {"role": "user", "content": json.dumps({"wishes": wishes}, ensure_ascii=False)},
-        ], max_tokens=4096)
+        ], max_tokens=32768)
         data = self._json(raw)
         if isinstance(data, dict):
             for k in ("queries", "items", "result", "wishes"):
@@ -245,7 +245,7 @@ class LLMClient:
         raw = self.chat([
             {"role": "system", "content": sys},
             {"role": "user", "content": json.dumps({"wishes": wishes, "cart": cart}, ensure_ascii=False)},
-        ], max_tokens=4096)
+        ], max_tokens=32768)
         d = self._json(raw)
         if not isinstance(d, dict):
             raise LLMError("review_cart: expected object")
@@ -289,22 +289,23 @@ class LLMClient:
             "- 1..59: слабая замена / компромисс (невыполнено важное условие: нет бренда, не острый и т. п.);\n"
             "- 0 (index=null): другой продукт, категорически НЕ подходит (например, масло вместо молока, "
             "свежий лук вместо замороженного, сладкий сок вместо печенья, другие пельмени вместо 'Бульмени').\n"
+            "Поле reason не нужно — только index и match_pct.\n"
             "Верни СТРОГО JSON-объект вида:\n"
-            "{\"<key>\": {\"index\": <0-based int или null>, \"match_pct\": <0..100>, \"reason\": \"<кратко>\"}, ...}.\n"
+            "{\"<key>\": {\"index\": <0-based int или null>, \"match_pct\": <0..100>}, ...}.\n"
             "Никаких пояснений вне JSON."
         )
         compact = [
             {
                 "key": it["key"],
                 "wish": it["wish"],
-                "candidates": [{"i": idx, "name": c.get("name"), "price": c.get("price")} for idx, c in enumerate(it.get("candidates") or [])],
+                "candidates": [{"i": idx, "name": c.get("name")} for idx, c in enumerate(it.get("candidates") or [])],
             }
             for it in items
         ]
         raw = self.chat([
             {"role": "system", "content": sys},
             {"role": "user", "content": json.dumps({"items": compact}, ensure_ascii=False)},
-        ], max_tokens=4096)
+        ], max_tokens=32768)
         d = self._json(raw)
         if not isinstance(d, dict):
             raise LLMError("choose_candidates_batch: expected object")
