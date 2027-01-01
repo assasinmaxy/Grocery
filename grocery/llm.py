@@ -1,6 +1,6 @@
 """OpenAI-compatible LLM client (chat/completions) used in a few narrow points."""
 from __future__ import annotations
-import json, os, re, urllib.request, urllib.error
+import json, os, re, time, urllib.request, urllib.error
 from typing import List, Dict, Any, Optional
 
 
@@ -23,46 +23,66 @@ class LLMClient:
 
     # ---------- low level ----------
     def chat(self, messages: List[Dict[str, str]], temperature: float = 0.0,
-             max_tokens: int = 32768, response_format: dict | None = None) -> str:
+             max_tokens: int = 32768, response_format: dict | None = None,
+             retries: int = 2, retry_delay: float = 2.0) -> str:
+        """Call the LLM; retry twice on network/HTTP/empty-answer failures."""
         if not self.api_key:
             raise LLMError("LLM_API_KEY is not set")
         payload = {"model": self.model, "messages": messages, "temperature": temperature,
                    "max_tokens": max_tokens}
         if response_format:
             payload["response_format"] = response_format
-        req = urllib.request.Request(
-            self.base_url + "/chat/completions",
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"})
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                data = json.loads(r.read().decode())
-        except urllib.error.HTTPError as e:
-            body = e.read().decode(errors="ignore")
-            if self.audit:
-                self.audit.log("llm_error", {"model": self.model, "messages": messages, "error": f"HTTP {e.code}: {body[:500]}"})
-            raise LLMError(f"HTTP {e.code}: {body[:300]}") from e
-        except Exception as e:
-            if self.audit:
-                self.audit.log("llm_error", {"model": self.model, "messages": messages, "error": str(e)})
-            raise LLMError(str(e)) from e
-        try:
-            content = data["choices"][0]["message"]["content"]
-            finish = data["choices"][0].get("finish_reason")
-            if self.audit:
-                self.audit.log("llm_call", {
-                    "model": self.model,
-                    "max_tokens": max_tokens,
-                    "finish_reason": finish,
-                    "messages": messages,
-                    "response": content,
-                    "usage": data.get("usage"),
-                })
-            return content
-        except Exception:
-            if self.audit:
-                self.audit.log("llm_error", {"model": self.model, "messages": messages, "error": f"unexpected: {str(data)[:500]}"})
-            raise LLMError(f"unexpected response: {str(data)[:300]}")
+        attempts = max(0, int(retries)) + 1
+        last_err: Optional[Exception] = None
+        for attempt in range(1, attempts + 1):
+            req = urllib.request.Request(
+                self.base_url + "/chat/completions",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"})
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    data = json.loads(r.read().decode())
+            except urllib.error.HTTPError as e:
+                body = e.read().decode(errors="ignore")
+                if self.audit:
+                    self.audit.log("llm_error", {"model": self.model, "messages": messages,
+                                                 "error": f"HTTP {e.code}: {body[:500]}", "attempt": attempt})
+                last_err = LLMError(f"HTTP {e.code}: {body[:300]}")
+                # 4xx (except 429) is a client error -> no point retrying
+                if 400 <= e.code < 500 and e.code != 429:
+                    raise last_err from e
+            except Exception as e:
+                if self.audit:
+                    self.audit.log("llm_error", {"model": self.model, "messages": messages,
+                                                 "error": str(e), "attempt": attempt})
+                last_err = LLMError(str(e))
+            else:
+                try:
+                    content = data["choices"][0]["message"]["content"]
+                    finish = data["choices"][0].get("finish_reason")
+                    if content is None or (isinstance(content, str) and not content.strip()):
+                        raise LLMError("empty response")
+                    if self.audit:
+                        self.audit.log("llm_call", {
+                            "model": self.model,
+                            "max_tokens": max_tokens,
+                            "finish_reason": finish,
+                            "messages": messages,
+                            "response": content,
+                            "usage": data.get("usage"),
+                        })
+                    return content
+                except Exception as e:
+                    if self.audit:
+                        self.audit.log("llm_error", {"model": self.model, "messages": messages,
+                                                     "error": f"unexpected: {str(data)[:500]}", "attempt": attempt})
+                    last_err = LLMError(f"unexpected response: {str(data)[:300]}")
+            if attempt < attempts:
+                try:
+                    time.sleep(retry_delay)
+                except Exception:
+                    pass
+        raise last_err or LLMError("LLM request failed")
 
     @staticmethod
     def _json(text: str):

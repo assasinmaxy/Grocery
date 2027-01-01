@@ -1492,3 +1492,106 @@ def test_parse_wishes_prompt_drops_unused_fields():
     assert rows[0]["name"] == "сыр"
     for dropped in ("position_id", "only_exact", "allow_substitute"):
         assert dropped not in c.sys
+
+
+def test_llm_chat_retries_twice_then_succeeds(monkeypatch):
+    import grocery.llm as _llm
+
+    calls = {"n": 0}
+
+    class _Resp:
+        def __init__(self, payload):
+            self._b = payload
+
+        def read(self):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise RuntimeError("network down")
+        return _Resp(json.dumps({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}).encode())
+
+    monkeypatch.setattr(_llm.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(_llm.time, "sleep", lambda s: None)
+    c = _llm.LLMClient(base_url="http://x", api_key="k", model="m")
+    assert c.chat([{"role": "user", "content": "hi"}]) == "ok"
+    assert calls["n"] == 3
+
+
+def test_llm_chat_gives_up_after_retries_and_does_not_retry_4xx(monkeypatch):
+    import grocery.llm as _llm
+    import urllib.error
+
+    calls = {"n": 0}
+
+    def fake_urlopen(req, timeout=None):
+        calls["n"] += 1
+        raise RuntimeError("always down")
+
+    monkeypatch.setattr(_llm.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(_llm.time, "sleep", lambda s: None)
+    c = _llm.LLMClient(base_url="http://x", api_key="k", model="m")
+    try:
+        c.chat([{"role": "user", "content": "hi"}])
+        assert False, "expected LLMError"
+    except _llm.LLMError:
+        pass
+    assert calls["n"] == 3  # 1 try + 2 retries
+
+    calls["n"] = 0
+
+    class _Err:
+        code = 400
+
+        def read(self):
+            return b"bad request"
+
+    def fake_400(req, timeout=None):
+        calls["n"] += 1
+        raise urllib.error.HTTPError("u", 400, "bad", {}, _Err())
+
+    monkeypatch.setattr(_llm.urllib.request, "urlopen", fake_400)
+    try:
+        c.chat([{"role": "user", "content": "hi"}])
+        assert False, "expected LLMError"
+    except _llm.LLMError:
+        pass
+    assert calls["n"] == 1  # 4xx is not retried
+
+
+def test_llm_chat_retries_on_empty_content(monkeypatch):
+    import grocery.llm as _llm
+
+    calls = {"n": 0}
+
+    class _Resp:
+        def __init__(self, payload):
+            self._b = payload
+
+        def read(self):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _Resp(json.dumps({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}).encode())
+        return _Resp(json.dumps({"choices": [{"message": {"content": "json"}, "finish_reason": "stop"}]}).encode())
+
+    monkeypatch.setattr(_llm.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(_llm.time, "sleep", lambda s: None)
+    c = _llm.LLMClient(base_url="http://x", api_key="k", model="m")
+    assert c.chat([{"role": "user", "content": "hi"}]) == "json"
+    assert calls["n"] == 2
