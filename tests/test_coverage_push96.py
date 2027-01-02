@@ -1688,3 +1688,12 @@ def test_lenta_default_min_cart_is_1700():
     assert p["balance_min_cart"]["vkusvill"] == 1200
     assert GroceryBot._default_min_cart("lenta") == 1700.0
     assert GroceryBot._default_min_cart("vkusvill") == 1200.0
+
+
+def test_effective_min_cart_floor_for_lenta():
+    from grocery.bot import GroceryBot
+
+    eff = GroceryBot._effective_min_cart({"vkusvill": 1200, "lenta": 1200})
+    assert eff == {"vkusvill": 1200, "lenta": 1700}
+    eff2 = GroceryBot._effective_min_cart({"vkusvill": 2000, "lenta": 2500})
+    assert eff2 == {"vkusvill": 2000, "lenta": 2500}

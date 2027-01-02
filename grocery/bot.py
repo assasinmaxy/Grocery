@@ -584,6 +584,19 @@ class GroceryBot:
             edit_message_id,
         )
 
+    LENTA_MIN_ORDER = 1700.0
+
+    @classmethod
+    def _effective_min_cart(cls, min_cart: dict) -> dict:
+        """Balancing minimums with Lenta's 1700 RUB minimum order applied."""
+        out = dict(min_cart or {})
+        try:
+            if float(out.get("lenta", 0)) < cls.LENTA_MIN_ORDER:
+                out["lenta"] = cls.LENTA_MIN_ORDER
+        except (TypeError, ValueError):
+            out["lenta"] = cls.LENTA_MIN_ORDER
+        return out
+
     @staticmethod
     def _default_min_cart(sid: str) -> float:
         """Default minimum cart for balancing mode (Lenta has a 1700 RUB minimum order)."""
@@ -2121,7 +2134,7 @@ class GroceryBot:
                     links.append((sid, cart["url"], totals[sid]))
             else:
                 costs = {sid: {str(it.get("key")): it["price"] * it["q"] for it in picks[sid]} for sid in plan_stores}
-                plan, active, sums = find_plan(plan_stores, costs, p["balance_min_cart"], p["store_priority"])
+                plan, active, sums = find_plan(plan_stores, costs, self._effective_min_cart(p["balance_min_cart"]), p["store_priority"])
                 if plan is None:
                     sid = min(totals, key=lambda s: totals[s])
                     for other in plan_stores:
