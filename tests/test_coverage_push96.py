@@ -1622,3 +1622,30 @@ def test_lenta_search_keeps_stock():
     res = lp.search("молоко")
     assert len(res) == 1
     assert res[0]["stock"] == 1
+
+
+def test_rank_candidates_drops_low_stock_with_30pct_headroom():
+    from grocery.parsing import parse_wish
+    from grocery.ranking import rank_candidates
+
+    w = parse_wish("Молоко 10 пачек")
+    cands = [
+        {"id": 1, "name": "Молоко 1л A", "price": 100, "package": "1л", "stock": 10},
+        {"id": 2, "name": "Молоко 1л B", "price": 110, "package": "1л", "stock": 12},
+        {"id": 3, "name": "Молоко 1л C", "price": 120, "package": "1л", "stock": 13},
+        {"id": 4, "name": "Молоко 1л D", "price": 130, "package": "1л", "stock": 44},
+    ]
+    ordered, _ = rank_candidates(w, cands)
+    ids = [c["id"] for c in ordered]
+    assert 1 not in ids and 2 not in ids      # 10 and 12 are below 13 (10 * 1.3)
+    assert 3 in ids and 4 in ids
+
+
+def test_rank_candidates_without_stock_keeps_items():
+    from grocery.parsing import parse_wish
+    from grocery.ranking import rank_candidates
+
+    w = parse_wish("Молоко 10 пачек")
+    cands = [{"id": 1, "name": "Молоко 1л", "price": 100, "package": "1л"}]
+    ordered, _ = rank_candidates(w, cands)
+    assert [c["id"] for c in ordered] == [1]

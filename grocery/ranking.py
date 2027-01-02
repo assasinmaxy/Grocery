@@ -1,10 +1,15 @@
 """Relevance-aware candidate ranking (no LLM)."""
 from __future__ import annotations
+import math
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from .rating import rating_score
 
 TOKEN_RE = re.compile(r"[a-zа-яё0-9]+", re.I)
+
+# Keep at least 30% of the ordered quantity in stock after the order
+# (if 10 packs are needed, the store must have >= 13).
+STOCK_HEADROOM = 0.30
 
 STOPWORDS = {
     "для", "на", "в", "во", "с", "со", "без", "из", "и", "или", "по", "к", "ко",
@@ -266,6 +271,17 @@ def rank_candidates(
         max_price = getattr(wish, "max_price", None)
         if max_price is not None and c.get("price") is not None and float(c["price"]) > float(max_price):
             continue
+        # Drop items the store cannot supply in the requested quantity with headroom
+        # (promo limits, low stock) — otherwise the site silently trims the cart and our
+        # total is wrong. After the order at least STOCK_HEADROOM of the qty must remain.
+        stock = c.get("stock")
+        if stock is None:
+            stock = c.get("available_quantity")
+        if isinstance(stock, (int, float)):
+            need = _compute_order_qty_raw(wish, c)
+            required = math.ceil(need * (1.0 + STOCK_HEADROOM))
+            if stock < required:
+                continue
         filtered.append(c)
     if not filtered:
         return [], 5
