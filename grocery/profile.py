@@ -13,7 +13,7 @@ DEFAULT_PROFILE = {
     "store_priority": ["vkusvill", "lenta"],
     "switch_threshold": 3000,
     "balance_diff_threshold": 300,
-    "balance_min_cart": {"vkusvill": 1200, "lenta": 1200},
+    "balance_min_cart": {"vkusvill": 1200, "lenta": 1700},
     "search_pool_size": 50,
     "question_level": "all",
     "schedule": {"days": ["wed", "sat"], "time": "14:30"},

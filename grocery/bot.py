@@ -584,13 +584,18 @@ class GroceryBot:
             edit_message_id,
         )
 
+    @staticmethod
+    def _default_min_cart(sid: str) -> float:
+        """Default minimum cart for balancing mode (Lenta has a 1700 RUB minimum order)."""
+        return 1700.0 if sid == "lenta" else 1200.0
+
     def show_balance(self, chat_id: int, edit_message_id: int | None = None):
         p = self.profile(chat_id)
         bm = p["balance_min_cart"]
         lines = ["Минимальная стоимость корзины в режиме балансировки:"]
         rows = []
         for sid, prov in self.providers.items():
-            lines.append(f"- {prov.name}: {bm.get(sid, 1200):g} ₽")
+            lines.append(f"- {prov.name}: {bm.get(sid, self._default_min_cart(sid)):g} ₽")
             rows.append([{"text": f"Изменить для {prov.name}", "callback_data": f"ask:balance:{sid}"}])
         rows.append(self._back_row("menu:settings"))
         return self._render(chat_id, "\n".join(lines), {"inline_keyboard": rows}, edit_message_id)
@@ -753,10 +758,16 @@ class GroceryBot:
             body = "Стоп-лист магазинов Ленты (нажмите на магазин, чтобы удалить из стоп-листа):"
         return self._render(chat_id, body, {"inline_keyboard": rows}, edit_message_id)
 
+    LENTA_STOCK_ASK_LIMIT = 5
+
     def _ask_lenta_stock_check(self, chat_id: int, links, wishes_dicts: list):
         """After sending a Lenta cart link ask whether every item was in stock."""
         if not any(sid == "lenta" for sid, _u, _t in (links or [])):
             return
+        pr = self.profile(chat_id)
+        hub_id = (pr.get("lenta_active_hub") or {}).get("store_id")
+        if pr.get("lenta_stock_ok_hub") == hub_id and int(pr.get("lenta_stock_ok_count") or 0) >= self.LENTA_STOCK_ASK_LIMIT:
+            return  # this hub already confirmed "all in stock" 5 times
         kb = {"inline_keyboard": [[
             {"text": "Всё в наличии", "callback_data": "lenta_check:ok"},
             {"text": "Есть отсутствующие", "callback_data": "lenta_check:missing"},
@@ -947,7 +958,14 @@ class GroceryBot:
             self._delete_message(chat_id, mid)
             if act == "ok":
                 self.audit.log("lenta_stock_ok", {}, chat_id=chat_id)
-                self.send(chat_id, "Отлично, корзина Ленты оставлена как есть.")
+                # Count confirmations per hub; stop asking after LENTA_STOCK_ASK_LIMIT of them.
+                pr = self.profile(chat_id)
+                hub_id = (pr.get("lenta_active_hub") or {}).get("store_id")
+                if pr.get("lenta_stock_ok_hub") != hub_id:
+                    pr["lenta_stock_ok_hub"] = hub_id
+                    pr["lenta_stock_ok_count"] = 0
+                pr["lenta_stock_ok_count"] = int(pr.get("lenta_stock_ok_count") or 0) + 1
+                self.save_profile(chat_id, pr)
                 return
             # "Есть отсутствующие" -> ban current hub and rebuild the cart with another one
             p = self.profile(chat_id)

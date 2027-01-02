@@ -1649,3 +1649,42 @@ def test_rank_candidates_without_stock_keeps_items():
     cands = [{"id": 1, "name": "Молоко 1л", "price": 100, "package": "1л"}]
     ordered, _ = rank_candidates(w, cands)
     assert [c["id"] for c in ordered] == [1]
+
+
+def test_lenta_stock_check_silent_on_ok_and_stops_after_5():
+    from grocery.bot import GroceryBot
+
+    classic = _ProbeAPI()
+    bot = GroceryBot(token="x", db_path=":memory:", api=classic)
+    bot.profile(1)["lenta_active_hub"] = {"store_id": 293, "label": "Гипер Лента"}
+
+    # no "оставлена как есть" message on ok
+    bot.pending[1] = {"kind": "lenta_check", "wishes": []}
+    bot.handle_callback({"id": "c1", "data": "lenta_check:ok", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert not any("оставлена как есть" in str(e[1]) for e in classic.sent)
+
+    # after 5 confirmations on the same hub the bot stops asking
+    for i in range(4):
+        bot.pending[1] = {"kind": "lenta_check", "wishes": []}
+        bot.handle_callback({"id": f"c{i}", "data": "lenta_check:ok", "message": {"chat": {"id": 1}, "message_id": 10}})
+    assert bot.profile(1)["lenta_stock_ok_count"] == 5
+    before = len(classic.sent)
+    bot._ask_lenta_stock_check(1, [("lenta", "https://lenta/1", 2000)], [])
+    assert len(classic.sent) == before  # no question anymore
+
+    # switching the hub resets the counter and asks again
+    bot.profile(1)["lenta_active_hub"] = {"store_id": 398, "label": "Гипер Лента другой"}
+    bot._ask_lenta_stock_check(1, [("lenta", "https://lenta/1", 2000)], [])
+    assert len(classic.sent) == before + 1
+    assert "В корзине Ленты всё есть" in str(classic.sent[-1][1])
+
+
+def test_lenta_default_min_cart_is_1700():
+    from grocery.profile import new_profile
+    from grocery.bot import GroceryBot
+
+    p = new_profile(1)
+    assert p["balance_min_cart"]["lenta"] == 1700
+    assert p["balance_min_cart"]["vkusvill"] == 1200
+    assert GroceryBot._default_min_cart("lenta") == 1700.0
+    assert GroceryBot._default_min_cart("vkusvill") == 1200.0

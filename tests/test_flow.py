@@ -39,6 +39,7 @@ def test_mode_b_balancing_two_carts():
     vv_cat = {k: [_prod(i, 1000)] for i, k in enumerate(["a", "b", "c", "d"], start=1)}
     ln_cat = {k: [_prod(i, 800)] for i, k in enumerate(["a", "b", "c", "d"], start=11)}
     bot, api, vv, ln = _bot_with(vv_cat, ln_cat)
+    bot.profile(1)["balance_min_cart"] = {"vkusvill": 1200, "lenta": 1200}
     for i, k in enumerate(["a", "b", "c", "d"], start=1):
         bot.state.save_message(1, i, "u", k)
     bot.cmd(1, {}, "/collect")
@@ -52,6 +53,7 @@ def test_mode_b_small_diff_still_balances_two_carts():
     vv_cat = {"a": [_prod(1, 700)], "b": [_prod(2, 700)], "c": [_prod(3, 1000)], "d": [_prod(4, 1000)]}
     ln_cat = {"a": [_prod(11, 900)], "b": [_prod(12, 900)], "c": [_prod(13, 700)], "d": [_prod(14, 700)]}
     bot, api, vv, ln = _bot_with(vv_cat, ln_cat)
+    bot.profile(1)["balance_min_cart"] = {"vkusvill": 1200, "lenta": 1200}
     for i, k in enumerate(["a", "b", "c", "d"], start=1):
         bot.state.save_message(1, i, "u", k)
     bot.cmd(1, {}, "/collect")
