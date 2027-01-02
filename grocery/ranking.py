@@ -281,6 +281,21 @@ def rank_candidates(
 
 def compute_order_qty(wish: Any, cand: Dict[str, Any]) -> int:
     """Compute cart quantity from wish qty/weight and candidate package size."""
+    q = _compute_order_qty_raw(wish, cand)
+    # Never request more than the store actually has: a promo item may be limited
+    # to 1-2 pcs and the site silently trims the cart, breaking our total.
+    stock = cand.get("stock")
+    if stock is None:
+        stock = cand.get("available_quantity")
+    if isinstance(stock, (int, float)):
+        try:
+            q = min(q, int(stock))
+        except Exception:
+            pass
+    return max(1, int(q))
+
+
+def _compute_order_qty_raw(wish: Any, cand: Dict[str, Any]) -> int:
     w_qty = float(getattr(wish, "qty", 1.0) or 1.0)
     w_weight = getattr(wish, "weight", None)
     if w_weight is None or w_qty > 1:

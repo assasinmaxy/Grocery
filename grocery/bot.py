@@ -1769,11 +1769,14 @@ class GroceryBot:
                 price = best.get("price") or 0
                 best_w = self._with_lenta_weight(sid, best)
                 q = compute_order_qty(w_obj, best_w)
+                desired_q = compute_order_qty(w_obj, best_w if best_w.get("stock") is None else {**best_w, "stock": None})
+                shortage = bool(desired_q > q)
                 item_rec = {
                     "id": best["id"], "q": q, "name": best.get("name"), "price": price,
                     "url": best.get("url"), "image": best.get("image") or "",
                     "key": wkey, "tier": best_tier, "store": sid,
                     "match_pct": match_pct,
+                    "shortage_notice": shortage,
                     "wish_name": w_obj.name, "wish_text": w_obj.text or w_obj.name,
                 }
                 items.append(item_rec)
@@ -2021,10 +2024,16 @@ class GroceryBot:
                 and getattr(vv_prov, "last_availability_status", None) not in ("resolved", None)):
             warnings.append("ВкусВилл: наличие не проверено — войдите в аккаунт в Настройки → Аккаунты магазинов.")
         self._update_progress(chat_id, progress_mid, "Сборка корзины: формирование ссылок...")
+        shortages: List[str] = []
+        for sid, its in picks.items():
+            for it in its:
+                if it.get("shortage_notice"):
+                    shortages.append(f"{it.get('name')}: в магазине всего {it.get('q')} шт.")
         self.pending_finalize[chat_id] = {
             "picks": picks,
             "wishes": wishes,
             "warnings": warnings,
+            "shortages": shortages,
             "llm_warnings": list(llm_warnings),
             "trigger": trigger,
             "pending_qids": set(),
@@ -2135,6 +2144,9 @@ class GroceryBot:
             warnings = [w for w in warnings
                         if not (str(w).strip().lower() in low_missing and len(str(w).strip()) <= 60)]
             warnings.append("Нет в корзине: " + ", ".join(missing_names) + ".")
+        for sn in (ctx.get("shortages") or []):
+            if sn not in warnings:
+                warnings.append(sn)
         self.audit.log("run_finalized", {
             "mode": mode, "total": S, "links": [{"store": s, "url": u, "sum": t} for s, u, t in links],
             "warnings": warnings,

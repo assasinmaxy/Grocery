@@ -505,6 +505,7 @@ class LentaProvider(StoreProvider):
                 "url": it.get("url"),
                 "image": it.get("image") or "",
                 "available": (stock > 0) if isinstance(stock, (int, float)) else None,
+                "stock": stock if isinstance(stock, (int, float)) else None,
                 "store": self.id,
             })
         return out

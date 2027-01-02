@@ -1595,3 +1595,30 @@ def test_llm_chat_retries_on_empty_content(monkeypatch):
     c = _llm.LLMClient(base_url="http://x", api_key="k", model="m")
     assert c.chat([{"role": "user", "content": "hi"}]) == "json"
     assert calls["n"] == 2
+
+
+def test_order_qty_capped_by_stock():
+    from grocery.parsing import parse_wish
+    from grocery.ranking import compute_order_qty
+
+    w = parse_wish("Молоко 10 пачек")
+    assert compute_order_qty(w, {"name": "Молоко 1л", "package": "1л", "price": 141.99}) == 10
+    # promo item limited to 1 pc in this hub -> never ask for 10
+    assert compute_order_qty(w, {"name": "Молоко 1л", "package": "1л", "price": 141.99, "stock": 1}) == 1
+    assert compute_order_qty(w, {"name": "Молоко 1л", "package": "1л", "price": 141.99, "stock": 3}) == 3
+    assert compute_order_qty(w, {"name": "Молоко 1л", "package": "1л", "price": 141.99, "stock": 0}) == 1
+
+
+def test_lenta_search_keeps_stock():
+    from grocery.stores.lenta import LentaProvider
+
+    lp = LentaProvider()
+    lp.set_location(store_id=293)
+    lp.client = type("C", (), {"call_tool": staticmethod(lambda tool, args: {"data": {"items": [
+        {"id": 1, "name": "Молоко 1л", "price": 141.99, "stock": 1},
+        {"id": 2, "name": "Молоко 1л другой", "price": 99, "stock": 0},
+    ]}})})()
+
+    res = lp.search("молоко")
+    assert len(res) == 1
+    assert res[0]["stock"] == 1
